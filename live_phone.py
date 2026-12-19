@@ -1,0 +1,1740 @@
+"""A device loop per pad. All writes require explicit, current, owner-selected modes."""
+
+import re
+import sqlite3
+import threading
+import time
+
+from PIL import ImageChops, ImageStat
+
+import live_turns as vision
+import phone_link
+import services
+import stall_diagnostics
+import strategy
+import table_view
+import vsphone
+from live import clear_unplayed, identifier, norm, now
+
+BALANCE_INTERVAL = 60
+READ_WARNING_SECONDS = 4
+PROFILE_TAB = (138, 2095)
+SETUP_TAB = (940, 2097)
+CREATE_TABLE = (823, 1800)
+TWO_PLAYERS = (143, 734)
+READY = (206, 2100)
+BACK = "back"
+
+
+def balance_due(p):
+    seen = p["seen"] or 0
+    return p["balance"] is None or not 0 <= now() - seen < BALANCE_INTERVAL
+
+
+def _counters(view):
+    if view.get("phase") != "profile":
+        return None
+    values = (view.get("credits"), view.get("coins"))
+    if all(type(v) is int and v >= 0 for v in values):
+        return values
+    return None
+
+
+class Check(Exception):
+    pass
+
+
+class PreviewUnavailable(vsphone.Temporary):
+    """A read before the deal can be retried without repeating an action."""
+
+
+def stop_job(db, p, reason):
+    db.sql("UPDATE phones SET guard=1,status=? WHERE id=?", (reason, p["id"]))
+    db.log(f"Телефон {p['display_number']} · {p['suffix']} · {reason}", True)
+    if p["oid"]:
+        db.review(p["oid"], reason)
+
+
+def note(db, pid, view):
+    phase = view["phase"]
+    if _counters(view) is not None:
+        db.sql(
+            "UPDATE phones SET balance=?,seen=?,coins=?,phase=? WHERE id=?",
+            (view["credits"], now(), view["coins"], phase, pid),
+        )
+        msg = f"Профиль · {view['credits']:,} кредитов · {view['coins']} монет".replace(
+            ",", " "
+        )
+    else:
+        db.sql("UPDATE phones SET phase=? WHERE id=?", (phase, pid))
+        msg = view.get("report") or {
+            "profile": "Баланс не подтверждён · повторная проверка",
+            "setup": "Настройка стола",
+            "registration": "Нужна регистрация",
+            "open": "Список открытых игр",
+            "private": "Список приватных игр",
+        }.get(phase, "Экран не распознан")
+    db.views[pid] = (now(), msg)
+    return msg
+
+
+class Port:
+    _read_stall = None
+    _diagnostics = None
+    _diagnostic_error = False
+    _recovery = None
+    _observation = None
+    _task_result = ""
+    _profile_retry = 0
+    _setup_wait = None
+    _setup_retry_at = 0
+    _check_create_at = None
+
+    def __init__(self, db, pid, code):
+        if identifier(code) != db.phone(pid)["key"]:
+            raise Check("Телефон изменился")
+        self.db = db
+        self.pid = pid
+        if getattr(db, "diagnostics_dir", None):
+            self._diagnostics = stall_diagnostics.Recorder(db.diagnostics_dir, pid)
+        self.code = code
+        self.control = vsphone.Controller(services.vs_request, services.phones)
+        self.s = {"code": code}
+        self.lock = threading.Lock()
+        self.last = 0
+        self.net = None
+        self.last_move = None
+        self.last_move_at = 0
+        self.deadline = 0
+        self.phase = ""
+        self.memory = strategy.TableMemory()
+        self.saw_hand = False
+        self.profile_sent = False
+        self.stop = None
+        self.match = None
+        self.slider_attempt = None
+        self.players_attempt = None
+        self.unplayed = 0
+        self.retry_after = 0
+        self.link = phone_link.Link(self._online, self.status)
+
+    def reset(self):
+        if not self.lock.acquire(blocking=False):
+            raise ValueError("Телефон занят")
+        try:
+            phone = self.db.phone(self.pid)
+            if not phone["guard"] or phone["oid"]:
+                raise ValueError("Сверьте заказ")
+            self.net = self.last_move = None
+            self.deadline = self.last_move_at = 0
+            self.phase = ""
+            self._recovery = None
+            self._observation = None
+            self._task_result = ""
+            self._profile_retry = 0
+            self._setup_wait = self._check_create_at = None
+            self._setup_retry_at = 0
+            self._clear_stall("reset")
+            self.saw_hand = False
+            self.profile_sent = False
+            self.match = None
+            self.slider_attempt = None
+            self.players_attempt = None
+            self.unplayed = 0
+            self.retry_after = 0
+            self.link = phone_link.Link(self._online, self.status)
+            self.s = {"code": self.code}
+        finally:
+            self.lock.release()
+
+    def _capture(self):
+        if self.db.refs.get(self.pid) != self.code:
+            raise Check("Список телефонов изменился")
+        vsphone.wait_for_frame(self.s.get("last_capture", -10))
+        f = self.control.frame(self.s, local=True)
+        self.last = time.monotonic()
+        if (f["width"], f["height"]) != (1080, 2220):
+            raise Check("Проверьте размер экрана")
+        im = f.pop("image")
+        g = f["game"]
+        if g["phase"] == "unknown":
+            kind = vision.tab(im)
+            if kind:
+                g = {"phase": kind}
+        return f, im, g
+
+    def _online(self):
+        """A temporary disconnect may only resume the same active farm job."""
+        p = self.db.phone(self.pid)
+        if (
+            self.db.halt
+            or (self.stop is not None and self.stop.is_set())
+            or self.db.refs.get(self.pid) != self.code
+            or not p
+            or p["key"] != identifier(self.code)
+            or not p["enabled"]
+            or p["guard"]
+            or p["job"] != "farm"
+            or p["oid"]
+            or not p["started"]
+            or (self.deadline and now() > self.deadline)
+        ):
+            raise Check("Партия остановлена или телефон изменился")
+        match = (p["started"], p["stake"], p["baseline"], p["opponent"])
+        if self.match is not None and self.match != match:
+            raise Check("Партия изменилась во время восстановления")
+        self.match = match
+        return p["online"] and now() - self.db.info["vs"] <= 100
+
+    def capture(self):
+        p = self.db.phone(self.pid)
+        if p["job"] == "farm" and p["started"] and p["enabled"] and not p["guard"]:
+            return self.link.read(self._capture)
+        # A dropped preview before the deal is not a failed command. Only
+        # retry a read, never an action, and only on the same live device.
+        for delay in (0.65, 1.3, None):
+            try:
+                return self._capture()
+            except phone_link.NETWORK as exc:
+                if (
+                    not phone_link.classify(exc)[0]
+                    or not self.db.config()["farm"]
+                    or self.db.halt
+                    or not p["enabled"]
+                    or p["guard"]
+                    or p["oid"]
+                    or p["job"] not in ("", "farm")
+                    or (self.deadline and now() > self.deadline)
+                    or (self.stop is not None and self.stop.is_set())
+                ):
+                    raise
+                self.status("Обновляю кадр VSPhone перед раздачей")
+                if delay is None or not self.allowed("farm"):
+                    self.s.pop("preview", None)
+                    self.control.preview.close()
+                    raise PreviewUnavailable from exc
+                time.sleep(delay)
+
+    def read(self):
+        f, im, g = self.capture()
+        if g["phase"] == "profile":
+            p = self.db.phone(self.pid)
+            counters = _counters(g)
+            if counters is None:
+                g = {
+                    "phase": "unconfirmed",
+                    "report": "Баланс не виден · проверяю ещё раз",
+                }
+            elif (
+                balance_due(p)
+                or p["phase"] != "profile"
+                or self.phase
+                in ("return_balance", "verify_deal", "farm_waiting", "await_deal")
+                or counters != (p["balance"], p["coins"])
+            ):
+                # Do not publish a transient OCR value to the allocator or
+                # settle a game from just one frame. Use only the newer token.
+                f, im, second = self.capture()
+                if _counters(second) != counters:
+                    g = {
+                        "phase": "unconfirmed",
+                        "report": "Баланс изменился между кадрами · проверяю ещё раз",
+                    }
+                else:
+                    g = second
+        if self.db.refs.get(self.pid) != self.code:
+            raise Check("Список телефонов изменился")
+        if self.phase in ("playing", "await_deal") and g.get("phase") == "table":
+            same_deal = self.phase == "playing" and self.memory.epoch == self.link.epoch
+            if self.phase == "await_deal":
+                self._clear_stall("await_deal")
+            elif self.memory.epoch not in (None, self.link.epoch):
+                self._clear_stall("reconnect")
+            elif g.get("action") in ("wait", "ready"):
+                self._clear_stall(g["action"])
+            if g.get("uncertain") and self.db.phone(self.pid)["job"] == "farm":
+                # Retry locally before observing this frame exactly once.
+                hand = self.memory.hand
+                expected = hand.expected
+                if expected is None and len(hand.confirmed) == len(hand.order):
+                    expected = hand.confirmed
+                fixed = table_view.recover_frame(
+                    im,
+                    g,
+                    trump=self.memory.trump if same_deal else None,
+                    expected=expected if same_deal else None,
+                    discarded=self.memory.out if same_deal else (),
+                    attacks=self.memory.own.visible_attacks(g) if same_deal else None,
+                )
+                if fixed is not g:
+                    g = f["game"] = fixed
+        if self.phase == "playing":
+            self.memory.observe(g, epoch=self.link.epoch)
+            if self._diagnostics:
+                active = self.db.phone(self.pid)
+                if active and active["job"] == "farm" and active["started"]:
+                    self._diagnose(
+                        "observe", g, self.memory, self.link.epoch, active["started"]
+                    )
+                    if g.get("phase") != "table":
+                        self._clear_stall("left_table")
+            if (
+                g.get("restored_card")
+                or g.get("restored_sources")
+                or g.get("suspect_cover")
+                or g.get("own_card")
+                or g.get("restored_table")
+                or g.get("verified_fan")
+                or g.get("duplicate_defence")
+                or g.get("pass_only")
+            ):
+                g["report"] = table_view.report(g)
+                if g.get("own_card"):
+                    g["report"] += "\nСвоя карта сверена по истории хода."
+                if g.get("restored_table"):
+                    g["report"] += "\nКарты сверены с историей стола."
+                if g.get("verified_fan"):
+                    g["report"] += "\nРука сверена с предыдущим ходом."
+        note(self.db, self.pid, g)
+        return f, im, g
+
+    def allowed(self, kind):
+        db = self.db
+        p = db.phone(self.pid)
+        cfg = db.config()
+        if (
+            db.halt
+            or not p["online"]
+            or not p["enabled"]
+            or p["guard"]
+            or p["job"]
+            and p["job"] != kind
+            or db.refs.get(self.pid) != self.code
+            or now() - db.info["vs"] > 100
+        ):
+            return False
+        if kind == "balance":
+            return bool(
+                cfg["farm"]
+                and not p["job"]
+                and not p["oid"]
+                and not p["started"]
+                and not p["stake"]
+                and p["phase"] in ("open", "setup")
+            )
+        if p["balance"] is None:
+            return False
+        if kind == "delivery":
+            o = db.order(p["oid"])
+            return (
+                cfg["delivery"]
+                and p["job"] == "delivery"
+                and db.can_contact(p["oid"])
+                and o["stage"] == "play"
+                and o["phone"] == self.pid
+            )
+        if kind != "farm" or p["oid"]:
+            return False
+        if self.phase == "farm_waiting":
+            return (
+                cfg["farm"]
+                and p["job"] == "farm"
+                and p["balance"] == p["baseline"]
+                and self.stake_allowed(cfg, p, p["stake"])
+            )
+        return cfg["farm"] or bool(p["started"] and p["job"] == "farm")
+
+    def act(self, f, point, kind):
+        if kind == "balance" and point != PROFILE_TAB:
+            raise Check("Для обновления баланса доступен только профиль")
+        active = kind == "farm" and self.phase in (
+            "await_deal",
+            "playing",
+            "return_balance",
+        )
+        delay = self.control.last_action + 2.22 - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        if active and (
+            not self._online()
+            or time.monotonic() - self.last > 6
+            or (self.phase == "playing" and not self.link.confirm(f["game"]))
+        ):
+            if self.phase == "playing":
+                # Not dispatched. Recompute from scratch when the next frame arrives.
+                self.last_move = None
+                self.link.lost()
+                return
+            raise Check("Устаревший кадр · проверьте стол")
+        if not point or not self.allowed(kind):
+            raise Check("Управление остановлено")
+        if (
+            kind == "farm"
+            and self.phase == "farm_waiting"
+            and (point != CREATE_TABLE or balance_due(self.db.phone(self.pid)))
+        ):
+            raise Check("Сверьте баланс перед созданием стола")
+        if kind == "farm" and self.phase == "await_deal":
+            # A soft pause finishes a dealt game, but cannot start a new one.
+            cfg, p = self.db.config(), self.db.phone(self.pid)
+            if not cfg["farm"] or not self.stake_allowed(cfg, p, p["stake"]):
+                raise Check("Фарм остановлен до готовности · проверьте стол")
+        if time.monotonic() - self.last > 6:
+            raise Check("Устаревший кадр")
+        if point == BACK and not (
+            kind == "farm" and self.phase == "return_balance" and self.saw_hand
+        ):
+            raise Check("Выход доступен только после окончания партии")
+        if isinstance(point, str) and point != BACK:
+            if kind != "delivery" or not re.fullmatch(r"[0-9]{2,8}", point):
+                raise Check("Проверьте код комнаты")
+            ack = services.vs_request(
+                "inputText", {"padCodes": [self.code], "text": point}
+            )
+            if isinstance(ack, dict):
+                ack = [ack]
+            result = vsphone.one(ack, self.code)
+            if str(result.get("taskStatus")) == "-1" or int(result["taskId"]) <= 0:
+                raise Check("Нет подтверждения ввода")
+            self.s["task"] = ({int(result["taskId"])}, time.monotonic())
+            self.control.last_action = time.monotonic()
+        else:
+            data = {"frame": f["frame"], "confirm": True}
+            if point == BACK:
+                data["action"] = BACK
+            else:
+                data.update(action="tap", x=point[0], y=point[1])
+                if len(point) == 4:
+                    data.update(action="swipe", endX=point[2], endY=point[3])
+            if active:
+                if self.phase == "playing":
+                    self.link.remember(f["game"])
+                if not self.link.dispatch(lambda: self.control.action(self.s, data)):
+                    if self.phase == "playing" and self.link.previous is None:
+                        self.last_move = None
+                    if self.phase == "return_balance" and point == PROFILE_TAB:
+                        self._retry_profile_later()
+                    return
+                try:
+                    done = self.link.wait_task(
+                        lambda: self.control.task(self.s),
+                        0.65,
+                        first=0.32 if self.phase == "playing" else None,
+                        card_drag=self.phase == "playing" and len(point) == 4,
+                        defer=True,
+                    )
+                except phone_link.AwaitingTask as pending:
+                    game = f.get("game") or {}
+                    if self.phase == "playing":
+                        kind = "drag" if len(point) == 4 else game.get("action")
+                    elif self.phase == "await_deal":
+                        kind = "ready"
+                    else:
+                        kind = "back" if point == BACK else "profile"
+                    self._observation = phone_link.Observation(
+                        kind, game, point, str(pending)
+                    )
+                    raise
+                if (
+                    done is None
+                    and self.phase == "return_balance"
+                    and point == PROFILE_TAB
+                ):
+                    self._retry_profile_later()
+                if self.phase == "playing" and not self.link.interrupted:
+                    self.memory.played(f["game"], point, rejected=done is False)
+                return
+            if kind in ("farm", "balance"):
+                self._send_setup(data, point)
+                return
+            self.control.action(self.s, data)
+        for _ in range(10):
+            time.sleep(0.65)
+            state = self.control.task(self.s)
+            if not state["pending"]:
+                if not state["done"]:
+                    raise Check("Команда не выполнена")
+                return
+        raise Check("Нет подтверждения от VSPhone")
+
+    @staticmethod
+    def _setup_owner(p):
+        return tuple(
+            p[k]
+            for k in ("key", "changed", "job", "started", "stake", "baseline", "oid")
+        )
+
+    def _send_setup(self, data, point):
+        """Only send once. Before Ready there is no started match for Link._online."""
+        p = self.db.phone(self.pid)
+        if self._setup_wait or p["oid"] or p["job"] not in ("", "farm"):
+            raise Check("Изменилось задание при настройке стола")
+        label = {
+            SETUP_TAB: "настройки стола",
+            PROFILE_TAB: "профиль",
+            TWO_PLAYERS: "число игроков",
+            CREATE_TABLE: "создание стола",
+        }.get(tuple(point), "ставка")
+        start = time.monotonic()
+        owner = self._setup_owner(p)
+        try:
+            self.control.action(self.s, data)
+        except phone_link.NETWORK as exc:
+            if not phone_link.classify(exc)[0]:
+                raise
+            # The acknowledgement itself was lost. There is no task to poll.
+            self._setup_wait = (owner, label, start, False)
+            reason = "нет ответа на касание"
+        else:
+            self._setup_wait = (owner, label, start, True)
+            for _ in range(3):
+                time.sleep(0.65)
+                if self._poll_setup(initial=True):
+                    return
+                if self.db.halt or (self.stop and self.stop.is_set()):
+                    break
+            reason = "жду подтверждения"
+        self.s.pop("frame", None)
+        self.status(f"VSPhone · {label} · {reason}")
+        self.db.log(f"Телефон {p['display_number']} · VSPhone · {label} · {reason}")
+
+    def _poll_setup(self, *, initial=False):
+        """Drain this phone's exact task before allowing a fresh decision."""
+        owner, label, start, queued = self._setup_wait
+        p = self.db.phone(self.pid)
+        if (
+            self.db.halt
+            or (self.stop and self.stop.is_set())
+            or not p
+            or not p["enabled"]
+            or p["guard"]
+        ):
+            return False
+        if self.db.refs.get(self.pid) != self.code or self._setup_owner(p) != owner:
+            raise Check("Телефон или задание изменились при переподключении")
+        if not p["online"] or now() - self.db.info["vs"] > 100:
+            return False
+        if queued:
+            try:
+                state = self.control.task(self.s)
+            except phone_link.NETWORK as exc:
+                if not phone_link.classify(exc)[0]:
+                    raise
+                return False
+            if state.get("pending"):
+                return False
+            uncertain = state.get("expired") or state.get("uncertain")
+            if not state.get("done") and not uncertain:
+                raise Check(f"VSPhone не выполнил команду · {label}")
+        else:
+            uncertain = True
+        self._setup_wait = None
+        if not initial or uncertain:
+            elapsed = round(time.monotonic() - start)
+            result = "нет подтверждения" if uncertain else "выполнено"
+            self.db.log(
+                f"Телефон {p['display_number']} · VSPhone · {label} · {result} · {elapsed} с"
+            )
+            self.status("Сверяю экран после переподключения")
+            if self.phase == "farm_waiting":
+                # Keep the original reservation. Never press Create again on
+                # a stale setup frame, even when the response was lost.
+                self._check_create_at = max(start + 45, time.monotonic() + 6)
+                self.deadline = now() + 120
+            elif self.phase == "verify_deal":
+                self.deadline = now() + 45
+                if uncertain:
+                    self._retry_profile_later()
+            elif uncertain:
+                self._setup_retry_at = time.monotonic() + 6
+        return True
+
+    def status(self, text):
+        self.db.sql(
+            "UPDATE phones SET status=? WHERE id=? AND guard=0", (text, self.pid)
+        )
+
+    def profile_frame(self, im, kind):
+        """Return the second frame only when both show an open lobby and profile tab."""
+        if vision.tab(im) != "open" or not vision.profile_tab_visible(vision.ocr(im)):
+            self.status("Не видна вкладка профиля · проверяю баланс позже")
+            return None
+        fresh, second, g = self.read()
+        if (
+            g["phase"] == "open"
+            and vision.tab(second) == "open"
+            and vision.profile_tab_visible(vision.ocr(second))
+            and self.allowed(kind)
+        ):
+            return fresh
+        return None
+
+    def open_profile(self, im, kind):
+        fresh = self.profile_frame(im, kind)
+        if fresh is not None:
+            self.status("Сверяю баланс в профиле")
+            if self.phase == "return_balance":
+                self.profile_sent = True
+            self.act(fresh, PROFILE_TAB, kind)
+
+    def leave_finished_table(self, frame):
+        """Latch before dispatch. A stale rematch frame must never send a second Back."""
+        if self.phase != "playing" or not self.saw_hand:
+            return
+        self.phase = "return_balance"
+        self.deadline = now() + 120
+        self.profile_sent = False
+        if self.link.interrupted:
+            self.status("После обрыва связи жду выхода со стола")
+            return
+        self.status("Партия завершена · выхожу со стола")
+        self.act(frame, BACK, "farm")
+
+    def finish_unplayed(self, p, g):
+        """A missing deal is not a draw. Reconcile before allowing another table."""
+        if p["baseline"] is None or g.get("credits") != p["baseline"]:
+            raise Check("Раздачу не увидел, баланс изменился · нужна сверка")
+        db = self.db
+        with db.lock:
+            if p["guard"] or p["oid"] or db.halt:
+                raise Check("Сверка остановлена")
+            running = db.config()["farm"]
+            self.unplayed = self.unplayed + 1 if running else 0
+            hold = self.unplayed >= 2
+            status = "Стол закрыт до раздачи · баланс не изменился"
+            if hold:
+                status = "Два стола закрылись до раздачи · проверьте телефон"
+            elif running:
+                status += " · повтор через 5 с"
+            if not clear_unplayed(db.db, p, status, hold=hold):
+                raise Check("Состояние телефона изменилось во время сверки")
+            db.log(f"Телефон {p['display_number']} · {p['suffix']} · {status}", hold)
+        self.retry_after = now() + 5 if running and not hold else 0
+        self.phase = ""
+        self._check_create_at = None
+        self._profile_retry = 0
+        self.deadline = 0
+        self.match = self.last_move = self.net = None
+        self.last_move_at = 0
+        self.memory = strategy.TableMemory()
+        self.link = phone_link.Link(self._online, self.status)
+
+    def check_exit_before_deal(self, im, g, p):
+        """Do not wait for a hand on a screen that already returned to the lobby."""
+        phase = g["phase"]
+        if (
+            self.phase == "farm_waiting"
+            and self._check_create_at is not None
+            and time.monotonic() < self._check_create_at
+            and phase in ("open", "profile", "setup")
+        ):
+            # Do not release a delayed Create on a stale profile or lobby.
+            return True
+        if phase == "profile":
+            self.finish_unplayed(p, g)
+            return True
+        if self.phase == "verify_deal" and not (
+            0 < self._profile_retry <= time.monotonic()
+        ):
+            return True
+        if phase == "open":
+            fresh = self.profile_frame(im, "farm")
+        elif phase == "setup" and (
+            self.phase != "farm_waiting" or self._check_create_at is not None
+        ):
+            # A stale setup immediately after Create does not prove an exit.
+            fresh, _, second = self.read()
+            if second["phase"] != "setup" or not self.allowed("farm"):
+                return True
+        else:
+            return False
+        if fresh is not None:
+            if self.phase == "verify_deal":
+                self._profile_retry = -1
+            self.phase = "verify_deal"
+            self.deadline = now() + 45
+            self.status("Возврат до раздачи · сверяю баланс")
+            self.act(fresh, PROFILE_TAB, "farm")
+        return True
+
+    def select(self, f, im, kind):
+        """Only deliveries may join an existing table."""
+        if kind != "delivery":
+            raise Check("Подключение к чужому столу доступно только для выдачи")
+        db = self.db
+        p = db.phone(self.pid)
+        tab = "private"
+        cfg = db.config()
+        if now() - (p["seen"] or 0) > 90:
+            raise Check("Обновите баланс перед выдачей")
+        order = db.order(p["oid"])
+        if not order or order["mode"] != "private":
+            raise Check("Нет приватного стола покупателя")
+        a = vision.rows(im, tab)
+        if not list(vision.pick(a, cfg, p["balance"], set(), order)):
+            self.status("Поиск приватного стола покупателя")
+            return
+        f, second, g = self.read()
+        if g["phase"] != tab:
+            return
+        b = vision.rows(second, tab)
+        row = vision.stable_row(a, b, cfg, p["balance"], set(), order)
+        if not row:
+            return
+        # The OCR pass is slow. Compare the same row on a fresh third frame.
+        f, third, g = self.read()
+        if g["phase"] != tab or not self.allowed(kind):
+            return
+        y = row["y"]
+        diff = ImageChops.difference(second, third).crop((10, y - 103, 1060, y + 54))
+        if max(ImageStat.Stat(diff).mean) > 1.3:
+            return
+        with db.lock:
+            latest = db.phone(self.pid)
+            if (
+                latest["job"] != p["job"]
+                or latest["oid"] != p["oid"]
+                or cfg != db.config()
+                or latest["balance"] != p["balance"]
+            ):
+                return
+            db.sql(
+                "UPDATE phones SET opponent=?,stake=?,job=?,baseline=?,changed=? WHERE id=?",
+                (row["name"], row["stake"], kind, p["balance"], now(), self.pid),
+            )
+        self.phase = "password"
+        self.deadline = now() + 25
+        self.status("Выбран стол · проверяю участника и ставку")
+        self.act(f, (1012, y), kind)
+
+    @staticmethod
+    def stake_allowed(cfg, p, stake):
+        return (
+            stake in vision.STAKES
+            and cfg["low"] <= stake <= cfg["high"]
+            and p["balance"] is not None
+            and p["balance"] - stake >= cfg["reserve"]
+        )
+
+    def farm_setup(self, im, game, p, cfg):
+        """Check two fresh setups and reserve this phone before the only Create tap."""
+        db = self.db
+        words = vision.ocr(im)
+        setup = vision.public_setup(im, game, words)
+        if not setup:
+            self.status(
+                "Проверьте настройки · открытый стол, 36 карт, обычная скорость"
+            )
+            return
+        stake, players = setup
+        fresh, second, current = self.read()
+        if current["phase"] != "setup":
+            return
+        words = vision.ocr(second)
+        if vision.public_setup(second, current, words) != setup:
+            self.status("Проверяю ставку и настройки стола")
+            return
+        with db.lock:
+            latest = db.phone(self.pid)
+            if (
+                not self.allowed("farm")
+                or cfg != db.config()
+                or latest["job"]
+                or latest["oid"]
+                or latest["started"]
+                or latest["stake"]
+                or latest["phase"] != "setup"
+                or latest["balance"] != p["balance"]
+                or balance_due(latest)
+                or db.waiting_for(latest)
+            ):
+                return
+            if players != 2:
+                # The default on a fresh install can be three players. A tap
+                # on the selector cannot authorize a subsequent Create tap.
+                prior = self.players_attempt
+                if prior and time.monotonic() - prior[1] < 2.5:
+                    self.status("Проверяю число игроков")
+                    return
+                if prior and prior[0] >= 2:
+                    self.status("Выберите 2 игроков на вкладке создания")
+                    return
+                self.players_attempt = (prior[0] + 1 if prior else 1, time.monotonic())
+                self.status(f"За столом {players} · выбираю 2 игроков")
+                point = TWO_PLAYERS
+            elif not self.stake_allowed(cfg, latest, stake):
+                self.players_attempt = None
+                target = cfg["low"]
+                prior = self.slider_attempt
+                attempt = prior[1] if prior and prior[0] == target else 0
+                if attempt and time.monotonic() - prior[2] < 2.5:
+                    self.status("Сверяю сумму после смены ставки")
+                    return
+                point = vision.stake_gesture(second, words, target, stake, attempt)
+                if not point or attempt >= 2:
+                    self.status(
+                        f"В игре ставка {stake} · выставьте {target} кр. на вкладке создания"
+                    )
+                    return
+                self.slider_attempt = (target, attempt + 1, time.monotonic())
+                self.status(f"Выставляю ставку {target} кр.")
+            else:
+                # Persist the claim before dispatch. Lost acknowledgements must
+                # never send Create a second time, even across a server restart.
+                db.sql(
+                    """UPDATE phones SET job='farm',opponent='',stake=?,baseline=balance,
+                       changed=?,status=? WHERE id=?""",
+                    (stake, now(), f"Создаю открытый стол · {stake} кр.", self.pid),
+                )
+                self.phase = "farm_waiting"
+                self._check_create_at = None
+                # Bound to this single Create, after two identical setup reads.
+                self.created_stake = stake
+                self.ready_candidate = None
+                self.seat_empty = False
+                self.ready_hidden = 0
+                self.rival_ready = False
+                self.ready_at = 0
+                self.ready_retry = False
+                self.deadline = now() + 120
+                self.slider_attempt = None
+                self.players_attempt = None
+                point = CREATE_TABLE
+        self.act(fresh, point, "farm")
+        if point == CREATE_TABLE and not self._setup_wait:
+            self.status(f"Свой стол · {stake} кр. · жду соперника")
+
+    def farm_ready(self, f, im, game, p):
+        """Only arm a fresh table created by this port. Never handle rematches here."""
+        db = self.db
+        replacement = self.phase == "await_deal"
+        if (
+            self.phase not in ("farm_waiting", "await_deal")
+            or p["job"] != "farm"
+            or bool(p["started"]) != replacement
+        ):
+            raise Check("Нужно сверить созданный стол")
+        previous = getattr(self, "ready_candidate", None)
+        self.ready_candidate = None
+        if replacement and (
+            self.saw_hand or self.link.interrupted or not db.config()["farm"]
+        ):
+            return
+        phase = game["phase"]
+        if phase not in ("table", "unknown"):
+            return
+        if phase == "table" and (
+            game.get("action") not in ("ready", "wait", "unknown")
+            or game.get("hand")
+            or game.get("piles")
+        ):
+            return
+        words = vision.ocr(im)
+        if any(
+            re.search(r"реванш|сыграть ещё|результат партии", w["s"], re.IGNORECASE)
+            for w in words
+        ):
+            raise Check("На экране реванш · проверьте стол")
+        button, active = vision.ready_button(im, words, game)
+        if not button:
+            if replacement:
+                self.ready_hidden += 1
+            self.status(
+                "Свой стол · жду раздачу"
+                if replacement
+                else "Свой стол · жду кнопку «Готов»"
+            )
+            return
+        amounts = vision.lobby_stakes(words)
+        if amounts and amounts != {p["stake"]}:
+            raise Check("Ставка созданного стола не совпала · проверьте телефон")
+        # OCR often merges the top-right number with the credit icon. The
+        # same table cannot change price when a player leaves. Require two
+        # live, red Ready frames before using the verified creation price.
+        verified_button = (
+            active
+            and phase == "table"
+            and game.get("action") == "ready"
+            and getattr(self, "created_stake", None) == p["stake"]
+            and p["balance"] == p["baseline"]
+        )
+        if replacement and self.ready_hidden and verified_button:
+            # A visitor may leave for just one captured frame. The newly
+            # active button itself must still be confirmed twice below.
+            self.seat_empty = True
+        self.ready_hidden = 0
+        name = vision.lobby_opponent(words)
+        rival = vision.ready_label(words, (180, 0, 720, 600))
+        if (
+            not name
+            and not rival
+            and vision.phrase(
+                words,
+                r"(?:ожидание|жд[её]м)(?: игрока| соперника)?[.…]*",
+                (0, 0, 1080, 750),
+            )
+        ):
+            self.seat_empty = True
+            self.status("Свой стол · жду соперника")
+            return
+        # A cropped nickname or a readiness badge can make the name
+        # unreadable. Confirm the button and stake twice in this case.
+        if (replacement or not name) and not amounts and not verified_button:
+            self.status("Свой стол · сверяю ставку и готовность")
+            return
+        retry = False
+        if replacement:
+            # A new occupant can clear our ready flag. Never toggle on
+            # unchanged frames or repeat a command with an uncertain result.
+            changed = name and norm(name) != norm(p["opponent"])
+            if not (changed or self.seat_empty or (rival and not self.rival_ready)):
+                # The first tap can land during a seat transition. Only an
+                # acknowledged gesture followed by the same, still active
+                # button on two new frames permits one retry for this seat.
+                if not (
+                    active
+                    and self.ready_at
+                    and not self.ready_retry
+                    and time.monotonic() - self.ready_at >= 3
+                    and (verified_button or rival or name or self.rival_ready)
+                ):
+                    return
+                retry = True
+        if replacement or not name:
+            # An unstable nickname or badge must not prevent a verified
+            # replacement from starting. Exclusion lists require exact names.
+            blocked = db.one("SELECT 1 FROM blocks LIMIT 1")
+            candidate = (
+                norm(name) if blocked or not verified_button else "",
+                rival if not verified_button else False,
+                retry and not verified_button,
+                verified_button,
+            )
+            if previous != candidate:
+                self.ready_candidate = candidate
+                self.status("Свой стол · подтверждаю активную кнопку «Готов»")
+                return
+        with db.lock:
+            latest = db.phone(self.pid)
+            if (
+                latest["started"] != p["started"]
+                or latest["opponent"] != p["opponent"]
+                or latest["changed"] != p["changed"]
+                or latest["stake"] != p["stake"]
+                or not self.allowed("farm")
+            ):
+                return
+            if db.one("SELECT 1 FROM blocks LIMIT 1"):
+                if not name:
+                    self.status("Свой стол · сверяю ник с исключениями")
+                    return
+                if db.one("SELECT 1 FROM blocks WHERE norm=?", (norm(name),)):
+                    raise Check("Соперник в исключениях · покиньте стол")
+            if replacement:
+                db.sql("UPDATE phones SET opponent=? WHERE id=?", (name, self.pid))
+                self.match = None
+            else:
+                db.sql(
+                    "UPDATE phones SET started=?,opponent=? WHERE id=?",
+                    (now(), name, self.pid),
+                )
+                self.phase = "await_deal"
+                self.deadline = now() + 120
+            self.seat_empty = False
+            self.rival_ready = rival
+            self.ready_retry = retry
+            self.ready_at = 0
+        self.act(f, READY, "farm")
+        if not self.link.interrupted:
+            self.ready_at = time.monotonic()
+        self.status(f"Свой стол · {p['stake']} кр. · ожидание раздачи")
+
+    def _diagnose(self, method, *args):
+        if not self._diagnostics:
+            return
+        try:
+            getattr(self._diagnostics, method)(*args)
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never stop a live turn
+            # A full disk or unavailable folder must never stop the game.
+            if not self._diagnostic_error:
+                self._diagnostic_error = True
+                try:
+                    self.db.log(
+                        "Не удалось записать диагностику паузы · " + type(exc).__name__
+                    )
+                except sqlite3.Error:
+                    self._diagnostics = None
+
+    def _clear_stall(self, reason):
+        self._read_stall = None
+        self._diagnose("finish", reason)
+
+    def _blocked(self, g, p, im, reason=None):
+        if g.get("phase") == "table" and g.get("action") == "wait":
+            self._waiting_for_read(g, p)
+            return
+        if (
+            p["job"] != "farm"
+            or g.get("phase") != "table"
+            or g.get("action") == "ready"
+        ):
+            self._clear_stall("turn_changed")
+            return
+        if reason:
+            g = {**g, "issue": reason}
+        self._waiting_for_read(g, p)
+        if self._read_stall and self._read_stall[2] and self._diagnostics:
+            self._diagnose(
+                "blocked",
+                p,
+                g,
+                im,
+                self._read_stall[1],
+                time.monotonic(),
+                reason or g.get("issue", "uncertain"),
+            )
+
+    def _waiting_for_read(self, g, p):
+        """Record one diagnostic per blocked turn, never profile pixels or names."""
+        message = table_view.read_status(g)
+        if g.get("action") == "wait" or p["job"] != "farm":
+            self._clear_stall("wait")
+            self.status(message)
+            return
+        stamp = time.monotonic()
+        key = p["started"]
+        stall = self._read_stall
+        if not stall or stall[0] != key:
+            if stall:
+                self._clear_stall("new_game")
+            self._read_stall = (key, stamp, False)
+        elif stamp - stall[1] >= READ_WARNING_SECONDS:
+            seconds = int(stamp - stall[1])
+            if not stall[2]:
+                self.db.log(
+                    f"Телефон {p['display_number']} · пауза {seconds} с · {message} · "
+                    f"{table_view.stall_note(g)}"
+                )
+                self._read_stall = (key, stall[1], True)
+            message += f" · {seconds} с"
+        self.status(message)
+
+    def play(self, f, im, g, p):
+        kind = p["job"]
+        if not p["started"]:
+            raise Check("Нет подтверждённого начала партии")
+        if g.get("uncertain") and not (
+            kind == "farm"
+            and (
+                g.get("cover_only")
+                or (g.get("action") == "pass" and g.get("pass_only"))
+                or (g.get("action") in vision.THROW_ACTIONS and g.get("throw_suits"))
+            )
+        ):
+            if kind == "farm" and g.get("action") == "lead" and not g.get("piles"):
+                card = table_view.first_visible_card(im)
+                if card and self.last_move != ("first", card):
+                    fresh, second, current = self.read()
+                    if (
+                        current.get("phase") == "table"
+                        and current.get("action") == "lead"
+                        and not current.get("uncertain", True)
+                        and not current.get("piles")
+                    ):
+                        # The opening animation ended. Plan from the clear hand
+                        # and require a second clear capture before any swipe.
+                        return self._play_turn(current, p, second)
+                    if (
+                        current["phase"] == "table"
+                        and current.get("action") == "lead"
+                        and not current.get("piles")
+                        and table_view.first_visible_card(second) == card
+                    ):
+                        self.last_move = ("first", card)
+                        self.last_move_at = now()
+                        self._clear_stall("edge_lead")
+                        self.status("Первый ход по видимому краю карты")
+                        self.act(fresh, (*card, 540, 940), kind)
+                        return
+            if kind != "farm":
+                self._waiting_for_read(g, p)
+            else:
+                self._blocked(g, p, im)
+            return
+        if kind == "delivery":
+            words = vision.ocr(im)
+            surrender = vision.phrase(words, "Сдаться")
+            if surrender and self.phase == "playing":
+                self.phase = "confirm_leave"
+                self.act(f, surrender, kind)
+                return
+            if self.phase == "playing":
+                raise Check("Кнопка завершения не распознана")
+            return
+        return self._play_turn(g, p, im)
+
+    def _play_turn(self, g, p, im=None):
+        kind = p["job"]
+        action = vision.turn(g)
+        if not action:
+            if g.get("uncertain") and not g.get("check_trump"):
+                self._blocked(g, p, im)
+                return
+            if (
+                self._diagnostics
+                and not g.get("check_trump")
+                and g.get("action") in ("take", "lead", "done", "pass")
+            ):
+                self._blocked(g, p, im, "no_safe_move")
+                return
+            self._clear_stall("wait_or_recheck")
+            if (
+                g.get("action") == "wait"
+                and self.last_move
+                and self.last_move[0] != "throw"
+                and not g.get("piles")
+                and not g.get("uncertain", True)
+            ):
+                self.last_move = None
+            self.status(
+                "Перепроверяю руку перед козырем"
+                if g.get("check_trump")
+                else "Ждём хода"
+            )
+            return
+        throwing = g["action"] in vision.THROW_ACTIONS
+        if throwing:
+            key = vision.throw_key(g)
+        elif g["action"] == "take":
+            key = vision.defence_key(g)
+        else:
+            key = ("lead", tuple(g["hand"]), g.get("trump"))
+        if self.last_move == key and not g.get("replan"):
+            # Never repeat a tap or an unverified drag. Keep observing until
+            # the position changes or the turn tracker allows a new decision.
+            if self._diagnostics and now() - self.last_move_at >= 2:
+                self._blocked(g, p, im, "unchanged_after_move")
+            if now() - self.last_move_at > 10:
+                self.status("Стол не изменился · жду смены позиции")
+            return
+        f, fresh_image, fresh = self.read()
+        if throwing:
+            action = vision.confirm_throw(g, action, fresh)
+        elif g["action"] == "take":
+            action = vision.confirm_defence(g, action, fresh)
+        elif g.get("action") == "lead":
+            action = vision.confirm_lead(g, action, fresh)
+            if not action:
+                if self._diagnostics:
+                    self._blocked(fresh, p, fresh_image, "lead_changed")
+                self.status("Сверяю первый ход на новом кадре")
+                return
+        elif fresh != g:
+            return
+        if not action:
+            if fresh.get("phase") == "table" and fresh.get("uncertain"):
+                self._blocked(fresh, p, fresh_image)
+            else:
+                if self._diagnostics:
+                    self._blocked(fresh, p, fresh_image, "confirmation_changed")
+                else:
+                    self._clear_stall("confirmation_changed")
+                self.status("Сверяю изменение стола")
+            return
+        self._clear_stall("move_confirmed")
+        self.last_move = key
+        self.last_move_at = now()
+        if g.get("replan"):
+            self.status("Карта осталась в руке · выбираю новый ход")
+        elif throwing and len(action) == 4:
+            self.status("Партия · Подкидываю карту")
+        elif throwing and g.get("pass_only"):
+            self.status("Партия · Пас · рука сверена после хода")
+        elif throwing and (g.get("suspect_cover") or fresh.get("suspect_cover")):
+            self.status(
+                "Партия · "
+                + table_view.ACTIONS[g["action"]]
+                + " · масть сверена по правилам"
+            )
+        elif g["action"] == "take" and (g.get("cover_only") or fresh.get("cover_only")):
+            self.saw_hand = True
+            self.status(
+                "Защита видимой картой · " + table_view.cover_label(fresh, action)
+            )
+        elif g["action"] == "take" and len(action) == 4:
+            self.status("Отбиваюсь · " + table_view.cover_label(fresh, action))
+        else:
+            self.status("Партия · " + g["report"].splitlines()[0])
+        self.act(f, action, kind)
+
+    def invite(self, f, im, g, p, order):
+        kind = "delivery"
+        step = self.phase
+        if not step and g["phase"] == "profile" and "credits" in g:
+            if (
+                g["credits"]
+                < order["amount"] - order["verified"] + self.db.config()["reserve"]
+            ):
+                raise Check("Недостаточно кредитов")
+            self.phase = "friends"
+            self.deadline = now() + 120
+            self.act(f, (264, 1114), kind)
+            return
+        words = vision.ocr(im)
+
+        def find(rx):
+            return vision.phrase(words, rx)
+
+        if step == "friends":
+            who = find(re.escape(order["nick"]))
+            if not who:
+                return
+            options = [w for w in words if abs(w["y"] + w["h"] // 2 - who[1]) < 62]
+            target = vision.phrase(options, "Принять|Пригласить")
+            if not target:
+                return
+            self.phase = "return"
+            self.act(f, target, kind)
+        elif step == "return" and find("Друзья"):
+            self.phase = "create"
+            self.act(f, (938, 2090), kind)
+        elif step == "create" and g["phase"] == "setup":
+            # Never drag a monetary slider based on an estimated position.
+            import game_view
+
+            if game_view._counter(im, 212) != order["stake"]:
+                stake = vision.text_at(words, 655, 124, 290, 151)
+                if vision.cash(stake) != order["stake"]:
+                    raise Check("Установите нужную ставку в настройках стола")
+
+            def bright(x, y):
+                return (
+                    min(ImageStat.Stat(im.crop((x - 30, y - 25, x + 30, y + 25))).mean)
+                    > 211
+                )
+
+            if not bright(112, 741):
+                self.act(f, (139, 739), kind)
+                return
+            if not bright(283, 992):
+                self.act(f, (320, 994), kind)
+                return
+            if not find("Приватная"):
+                raise Check("Проверьте приватность стола")
+            tick = im.crop((119, 1764, 171, 1814)).convert("RGB")
+            if max(ImageStat.Stat(tick).mean) < 172:
+                self.phase = "privacy"
+                self.act(f, (144, 1791), kind)
+                return
+            self.phase = "privacy"
+        elif step == "privacy" and g["phase"] == "setup":
+            if not find("Приватная") or not vision.phrase(
+                words, "Создать", (565, 1700, 480, 210)
+            ):
+                raise Check("Не подтверждён приватный стол")
+            if vision.cash(vision.text_at(words, 655, 124, 290, 151)) != order["stake"]:
+                raise Check("Ставка не подтверждена")
+            tick = im.crop((119, 1764, 171, 1814))
+            if max(ImageStat.Stat(tick).mean) < 172:
+                raise Check("Не подтверждена приватность")
+            self.phase = "invite"
+            self.act(f, (822, 1800), kind)
+        elif step == "invite" and find("Пригласить"):
+            self.phase = "recipient"
+            self.act(f, find("Пригласить"), kind)
+        elif step == "recipient":
+            who = find(re.escape(order["nick"]))
+            if not who:
+                return
+            self.phase = "waiting"
+            self.deadline = now() + 65
+            self.act(f, who, kind)
+
+    def _retry_profile_later(self):
+        # Only the profile tab is idempotent on a verified open lobby.
+        if not self._profile_retry:
+            self._profile_retry = time.monotonic() + 6
+
+    def _recover_connection(self):
+        self._online()  # checks owner, cancellation, match identity and deadline
+        if self._recovery is not None:
+            return
+        waiting = self._observation is not None
+        self.link.lost(quiet=waiting)
+        self.s.pop("frame", None)
+        p = self.db.phone(self.pid)
+        self._recovery = time.monotonic()
+        self._task_result = ""
+        if waiting:
+            reason = "Жду подтверждения · " + self._pending_status(
+                self._observation.stage
+            )
+        else:
+            self.s.pop("preview", None)
+            self.control.preview.close()
+            self.db.refresh.set()
+            reason = "Переподключение · " + (
+                "нет ответа о команде" if "task" in self.s else "нет свежего кадра"
+            )
+        self.status(reason)
+        self.db.log(
+            f"Телефон {p['display_number']} · VSPhone · {reason} · {self.phase}"
+        )
+
+    @staticmethod
+    def _pending_status(stage):
+        return {
+            "queued": "в очереди",
+            "running": "выполняется",
+            "missing": "нет записи о команде",
+            "partial": "неполный ответ",
+        }.get(stage, "статус неизвестен")
+
+    def _resume_connection(self):
+        # A late task response need not block an independently verified effect.
+        if "task" in self.s:
+            task = self.s["task"]
+            state = self.link.read(lambda: self.control.task(self.s))
+            if state.get("pending"):
+                stage = state.get("stage", "unknown")
+                self.status("Сверяю команду VSPhone · " + self._pending_status(stage))
+                if self._observation is None or len(task[0]) != 1:
+                    return False
+                frame, _, game = self.capture()
+                if not self._online() or self.s.get("task") is not task:
+                    self._observation.first = None
+                    return False
+                self._observation.frames += 1
+                if self._observation.first_delay is None:
+                    self._observation.first_delay = round(
+                        time.monotonic() - self._recovery, 1
+                    )
+                if self._observation.confirmed(
+                    stage, frame.get("frame"), game, self.link.epoch
+                ):
+                    # The next decision starts with another independent read.
+                    # Never replay the original touch or act on a proof frame.
+                    del self.s["task"]
+                    self._task_result = "эффект подтверждён двумя кадрами"
+                    return True
+                return False
+            uncertain = state.get("uncertain") or state.get("expired")
+            if not state.get("done") and not uncertain:
+                raise Check("VSPhone не выполнил команду · проверьте стол")
+            self._task_result = (
+                "срок подтверждения истёк" if uncertain else "команда подтверждена API"
+            )
+            if uncertain and self.phase == "return_balance" and self.profile_sent:
+                self._retry_profile_later()
+        return True
+
+    def tick(self):
+        try:
+            if self._setup_wait and not self._poll_setup():
+                return
+            if time.monotonic() < self._setup_retry_at:
+                return
+            if self._recovery is not None and not self._resume_connection():
+                return
+            f, im, g = self.read()
+            if self._recovery is not None:
+                self._online()
+                p = self.db.phone(self.pid)
+                elapsed = round(time.monotonic() - self._recovery)
+                result = self._task_result or "кадр получен"
+                if self._observation and self._observation.frames:
+                    result += (
+                        f" · кадров {self._observation.frames} · первый через "
+                        f"{self._observation.first_delay} с · {self._pending_status(self._observation.stage)}"
+                    )
+                self.db.log(
+                    f"Телефон {p['display_number']} · VSPhone · {result} · {elapsed} с · {g['phase']}"
+                )
+                self._recovery = None
+                self._observation = None
+                self.status("Сверяю экран VSPhone")
+            self._tick(f, im, g)
+        except PreviewUnavailable:
+            # Only a pre-deal read failed. Start with a new frame next tick.
+            return
+        except phone_link.RetryLater:
+            self._recover_connection()
+
+    def _tick(self, f, im, g):
+        db = self.db
+        p = db.phone(self.pid)
+        cfg = db.config()
+        kind = p["job"] or "farm"
+        phase = g["phase"]
+        # Farm always starts from a verified balance. Even a fresh public
+        # lobby is only a way back to the profile, never a source of games.
+        if phase in ("open", "setup") and not p["job"] and self.allowed("balance"):
+            if phase == "open":
+                self.open_profile(im, "balance")
+                return
+            if phase == "setup" and (balance_due(p) or db.waiting_for(p)):
+                fresh, _, current = self.read()
+                if current["phase"] == "setup" and self.allowed("balance"):
+                    self.status("Сверяю баланс в профиле")
+                    self.act(fresh, PROFILE_TAB, "balance")
+                return
+        if (
+            self.phase == "farm_waiting"
+            and cfg["farm"]
+            and (not p["online"] or now() - db.info["vs"] > 100)
+        ):
+            self.status("Жду обновления статуса VSPhone")
+            return
+        if self.phase == "farm_waiting" and not self.allowed("farm"):
+            if phase == "profile" and p["balance"] != p["baseline"]:
+                raise Check("Раздачу не увидел, баланс изменился · нужна сверка")
+            raise Check("Создание приостановлено · проверьте открытый стол")
+        if not p["job"] and (p["oid"] or p["started"] or p["stake"]):
+            self.status("Проверьте незавершённое задание")
+            return
+        if not self.allowed(kind):
+            if p["job"] and (
+                db.halt
+                or kind == "farm"
+                and not cfg["farm"]
+                or kind == "delivery"
+                and not cfg["delivery"]
+            ):
+                raise Check("Автоматизация остановлена. Сверьте состояние")
+            if not p["job"] and cfg["farm"] and p["balance"] is None:
+                self.status("Откройте игровой профиль для чтения баланса")
+            return
+        if self.deadline and now() > self.deadline:
+            raise Check("Истекло время ожидания. Проверьте стол")
+        if phase == "unconfirmed" or (phase == "profile" and _counters(g) is None):
+            self.status("Баланс не подтверждён · проверяю ещё раз")
+            return
+        if (
+            kind == "farm"
+            and p["job"] == "farm"
+            and not self.saw_hand
+            and self.phase in ("farm_waiting", "await_deal", "playing", "verify_deal")
+            and self.check_exit_before_deal(im, g, p)
+        ):
+            return
+        if self.phase == "farm_waiting" or (
+            self.phase == "await_deal"
+            and kind == "farm"
+            and getattr(self, "ready_at", 0)
+            and im is not None
+            and not self.saw_hand
+            and (
+                phase == "unknown"
+                or (
+                    phase == "table"
+                    and g.get("action") in ("ready", "wait", "unknown")
+                    and not g.get("hand")
+                    and not g.get("piles")
+                )
+            )
+        ):
+            self.farm_ready(f, im, g, p)
+            return
+        if p["started"]:
+            if phase == "profile":
+                diff = g["credits"] - p["baseline"]
+                if (
+                    kind == "farm"
+                    and self.saw_hand
+                    and self.phase == "playing"
+                    and diff
+                ):
+                    self.phase = "return_balance"
+                if (
+                    self.phase != "return_balance"
+                    or not -p["stake"] <= diff <= p["stake"]
+                ):
+                    raise Check("Неясный результат партии")
+                db.record(self.pid, diff, self.net)
+                self._profile_retry = 0
+                self.unplayed = self.retry_after = 0
+                self.net = None
+                self.phase = ""
+                self.last_move = None
+                self.saw_hand = False
+                self.match = None
+                self.link = phone_link.Link(self._online, self.status)
+                self.deadline = 0
+                return
+            if self.phase == "await_deal" and phase == "table":
+                if g["action"] == "ready" or (
+                    g["action"] == "wait" and g.get("hand") == [] and kind == "farm"
+                ):
+                    return
+                self.phase = "playing"
+                self.deadline = now() + 900
+                self.saw_hand = False
+                self.profile_sent = False
+                self.memory = strategy.TableMemory()
+                self.memory.observe(g, epoch=self.link.epoch)
+            if phase == "table" and g["action"] != "ready" and self.phase == "playing":
+                if g.get("hand") and not g.get("uncertain", True):
+                    self.saw_hand = True
+                if kind == "farm" and not self.link.can_play(g):
+                    if self._diagnostics:
+                        self._blocked(g, p, im, "connection_check")
+                    return
+                if kind == "farm" and self.memory.own.waiting:
+                    self.status("Сверяю стол после хода")
+                    return
+                self.play(f, im, g, p)
+                return
+            if kind == "farm" and self.phase == "playing" and vision.finished_table(g):
+                if not self.saw_hand:
+                    raise Check("Не подтверждена раздача · сверьте баланс")
+                self.leave_finished_table(f)
+                return
+            if (
+                kind == "farm"
+                and self.phase in ("playing", "return_balance")
+                and phase in ("open", "setup")
+            ):
+                if self.phase == "playing":
+                    if not self.saw_hand:
+                        raise Check("Не подтверждена раздача · сверьте баланс")
+                    self.phase = "return_balance"
+                    self.deadline = now() + 120
+                    self.status("Партия завершена · сверяю баланс")
+                if self.profile_sent:
+                    if phase == "open" and 0 < self._profile_retry <= time.monotonic():
+                        fresh = self.profile_frame(im, "farm")
+                        if fresh is not None:
+                            self._profile_retry = -1
+                            self.act(fresh, PROFILE_TAB, "farm")
+                    return
+                if phase == "open":
+                    self.open_profile(im, "farm")
+                elif phase == "setup":
+                    self.profile_sent = True
+                    self.act(f, PROFILE_TAB, "farm")
+                return
+            if kind == "farm" and (self.phase == "return_balance" or phase == "table"):
+                return
+            words = vision.ocr(im)
+            if kind == "farm":
+                if vision.finished_table(g, words):
+                    self.leave_finished_table(f)
+                return
+            text = " ".join(w["s"] for w in words).casefold()
+            if (
+                kind == "delivery"
+                and self.phase == "confirm_leave"
+                and "сдаться" in text
+            ):
+                ok = vision.phrase(words, "Да|Сдаться", (100, 900, 930, 550))
+                if ok:
+                    self.phase = "settling"
+                    self.act(f, ok, kind)
+                return
+            if re.search(
+                r"побед|выиграл|проиграл|ничья|поражени|партия завершена", text
+            ):
+                if kind == "delivery":
+                    self.net = vision.net_winnings(words, p["opponent"])
+                exit_button = vision.phrase(words, "Выйти|Закрыть|Профиль|Меню")
+                if exit_button:
+                    self.phase = "return_balance"
+                    self.act(f, exit_button, kind)
+                    return
+            if (
+                kind == "delivery"
+                and self.phase == "return_balance"
+                and phase in ("open", "private", "setup")
+            ):
+                self.act(f, (136, 2090), kind)
+                return
+            if phase == "table" and g["action"] == "ready":
+                raise Check("Проверьте итог партии")
+            return
+        if kind == "farm" and p["job"]:
+            raise Check("Нет подтверждения создания стола · сверьте телефон")
+        if self.phase == "waiting":
+            words = vision.ocr(im)
+            pt = vision.ready(words, p)
+            if pt and p["balance"] - p["stake"] >= cfg["reserve"]:
+                self.phase = "await_deal"
+                self.deadline = now() + 90
+                db.sql(
+                    "UPDATE phones SET started=?,baseline=balance WHERE id=?",
+                    (now(), self.pid),
+                )
+                self.act(f, pt, kind)
+                self.status("Ожидание раздачи")
+            return
+        if kind == "delivery":
+            o = db.order(p["oid"])
+            if o["mode"] == "invite":
+                if not self.deadline:
+                    self.deadline = now() + 120
+                self.invite(f, im, g, p, o)
+                return
+            if self.phase == "password":
+                words = vision.ocr(im)
+                if not vision.phrase(words, "пароль|код"):
+                    return
+                pin = db.pins.pop(p["oid"], None)
+                if not pin:
+                    raise Check("Нет кода комнаты")
+                self.phase = "enter"
+                self.act(f, pin, kind)
+                return
+            if self.phase == "enter":
+                words = vision.ocr(im)
+                ok = vision.phrase(words, "Войти|ОК|OK|Присоединиться")
+                if not ok:
+                    return
+                self.phase = "waiting"
+                self.act(f, ok, kind)
+                return
+        if p["balance"] - cfg["reserve"] < (
+            cfg["low"] if kind == "farm" else p["stake"]
+        ):
+            self.status("Остановка по балансу")
+            return
+        if kind == "farm":
+            if db.waiting_for(p):
+                db.allocate()
+                return
+            if now() < self.retry_after:
+                return
+            if phase == "profile":
+                self.slider_attempt = None
+                self.players_attempt = None
+                self.status("Открываю настройки своего стола")
+                self.act(f, SETUP_TAB, "farm")
+            elif phase == "setup":
+                self.farm_setup(im, g, p, cfg)
+            else:
+                self.status("Откройте вкладку «Профиль»")
+        elif phase == "private":
+            self.select(f, im, kind)
+        elif phase == "profile" and "credits" in g:
+            self.act(f, (674, 2094), kind)
+        else:
+            self.status("Откройте вкладку «Профиль»")
+
+
+def inspect_phone(db, pid):
+    port = db.ports.get(pid)
+    if not port or db.refs.get(pid) != port.code:
+        raise Check("Нет связи")
+    if not port.lock.acquire(blocking=False):
+        stamp, msg = db.views.get(pid, (0, ""))
+        return msg if now() - stamp < 6 else "Телефон занят. Повторите проверку позже."
+    try:
+        port.read()
+        return db.views[pid][1]
+    finally:
+        port.lock.release()
+
+
+def monitor(db, stop, pid, code):
+    # Release the slot even if an inventory refresh races construction
+    # or the preview channel raises on shutdown.
+    port = None
+    try:
+        with db.lock:
+            if db.refs.get(pid) != code or not db.phone(pid):
+                return
+            port = Port(db, pid, code)
+            port.stop = stop
+            db.ports[pid] = port
+            db.sql(
+                "UPDATE phones SET status='' WHERE id=? AND status='Повторяю запуск наблюдения'",
+                (pid,),
+            )
+        _poll_phone(db, stop, pid, code, port)
+    finally:
+        if port is not None and getattr(port, "_diagnostics", None):
+            port._clear_stall("monitor_stopped")
+        with db.lock:
+            db.ports.pop(pid, None)
+            db.active.discard(pid)
+
+
+def _poll_phone(db, stop, pid, code, port):
+    last_idle = 0
+    try:
+        while not stop.is_set() and db.refs.get(pid) == code:
+            p = db.phone(pid)
+            if not p:
+                break
+            cfg = db.config()
+            in_game = p["job"] == "farm" and bool(p["started"])
+            running = (
+                (p["online"] or in_game)
+                and p["enabled"]
+                and not p["guard"]
+                and (cfg["farm"] or bool(p["job"]))
+            )
+            # A bounded, manual trial owns the phone until it has checked
+            # its final balance. Never compete for its VSPhone screenshots.
+            reserved = p["guard"] and p["job"] == "farm" and not p["enabled"]
+            if (
+                (p["online"] or in_game)
+                and not reserved
+                and (running or last_idle <= now() - BALANCE_INTERVAL)
+            ):
+                try:
+                    with port.lock:
+                        if running:
+                            port.tick()
+                        else:
+                            port.read()
+                            if p["status"] == "Не получен кадр":
+                                db.sql(
+                                    "UPDATE phones SET status='' WHERE id=? AND job='' AND guard=0 AND status='Не получен кадр'",
+                                    (pid,),
+                                )
+                    last_idle = now()
+                except Exception as e:  # noqa: BLE001 - suspend all actions on this phone
+                    current = db.phone(pid)
+                    if not current:
+                        break
+                    if running and not (current["guard"] or db.halt or stop.is_set()):
+                        stop_job(
+                            db,
+                            current,
+                            str(e)
+                            if isinstance(e, (Check, phone_link.Disconnected))
+                            else "Проверьте экран и связь с телефоном",
+                        )
+                    elif not running:
+                        port.status("Не получен кадр")
+                        last_idle = now()
+            # During play, the frame limiter already paces the loop. Never
+            # accelerate idle, blocked, setup, delivery or settlement polling.
+            if (
+                running
+                and (
+                    port._recovery is None
+                    or (
+                        port._observation is not None
+                        and port._observation.first is not None
+                    )
+                )
+                and port._setup_wait is None
+                and port.phase in ("playing", "await_deal", "farm_waiting")
+                and p["job"] == "farm"
+            ):
+                stop.wait(0.05)
+            else:
+                stop.wait(1.05 if running else 3)
+    finally:
+        with port.lock:
+            port.control.preview.close()
+        p = db.phone(pid)
+        if (
+            db.refs.get(pid) != code
+            and not stop.is_set()
+            and p
+            and p["job"] == "farm"
+            and p["started"]
+            and not p["guard"]
+        ):
+            stop_job(db, p, "Телефон изменился · проверьте партию")

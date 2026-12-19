@@ -1,0 +1,793 @@
+"""Persistent live operations, isolated from the offline simulator."""
+
+import hashlib
+import json
+import sqlite3
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import live_market as market
+import services
+
+TRIAL_STATUS = "Проверка фарма · одна партия, 100 кр."
+
+DEFAULTS = {
+    "rate": 520,
+    "title": market.DEFAULT_TITLE,
+    "description": market.DEFAULT_DESC,
+    "low": 100,
+    "high": 100,
+    "reserve": 0,
+    "farm": False,
+    "delivery": False,
+    "auto_block": True,
+    "losses": 3,
+    "mode": "invite",
+    "server": "",
+    "chat": False,
+}
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS options(k TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS drafts(amount INTEGER PRIMARY KEY, selected INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS phones(id INTEGER PRIMARY KEY, key TEXT UNIQUE, suffix TEXT, online INTEGER DEFAULT 0,
+    enabled INTEGER DEFAULT 0, expires TEXT, balance INTEGER, seen INTEGER, coins INTEGER, phase TEXT DEFAULT '',
+    status TEXT DEFAULT '', nick TEXT DEFAULT '', job TEXT DEFAULT '', opponent TEXT DEFAULT '', stake INTEGER DEFAULT 0,
+    started INTEGER, baseline INTEGER, guard INTEGER DEFAULT 0, oid TEXT DEFAULT '', changed INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS removed_phones(id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL);
+-- Number the complete current list before filtering online devices or paging.
+-- Only id is stable enough for buttons, games, orders and device control.
+CREATE TEMP VIEW IF NOT EXISTS numbered_phones AS
+    SELECT *, row_number() OVER (ORDER BY id) AS display_number FROM phones;
+CREATE TABLE IF NOT EXISTS orders(oid TEXT PRIMARY KEY, buyer TEXT, uid TEXT, ts INTEGER, amount INTEGER,
+    kopecks INTEGER, state TEXT, stage TEXT, mode TEXT, lastmsg INTEGER DEFAULT 0, nick TEXT DEFAULT '',
+    wallet INTEGER, phone INTEGER, stake INTEGER DEFAULT 0, verified INTEGER DEFAULT 0, touched INTEGER DEFAULT 0,
+    note TEXT DEFAULT '', pending INTEGER DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS busy ON orders(phone) WHERE phone IS NOT NULL AND state='paid' AND stage IN ('assigned','play','review','receipt');
+CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY, phone INTEGER, ts INTEGER, seconds INTEGER,
+    delta INTEGER, opponent TEXT, oid TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS blocks(id INTEGER PRIMARY KEY, nick TEXT, norm TEXT UNIQUE, added INTEGER, source TEXT);
+CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY, ts INTEGER, note TEXT);
+"""
+
+
+def now():
+    return int(time.time())
+
+
+def norm(s):
+    return " ".join(s.casefold().split())
+
+
+def identifier(code):
+    return hashlib.sha256(code.encode()).hexdigest()
+
+
+def clear_unplayed(db, p, status, *, hold=False):
+    """Release only this specific farm claim after a fresh, unchanged profile.
+
+    Callers must have independently confirmed two identical profile counters.
+    No games, wins, losses or opponent history are written for a missing deal.
+    """
+    result = db.execute(
+        """UPDATE phones SET job='',opponent='',stake=0,started=NULL,baseline=NULL,
+           guard=?,status=? WHERE id=? AND key=? AND job='farm' AND oid=''
+           AND changed=? AND started IS ? AND stake=? AND stake>0 AND guard=?
+           AND status=? AND phase='profile' AND balance=baseline AND baseline=?
+           AND seen>=coalesce(started,changed) AND seen>=?""",
+        (
+            int(hold),
+            status,
+            p["id"],
+            p["key"],
+            p["changed"],
+            p["started"],
+            p["stake"],
+            p["guard"],
+            p["status"],
+            p["baseline"],
+            now() - 15,
+        ),
+    )
+    return result.rowcount == 1
+
+
+def day_start():
+    return int(
+        datetime.now(market.MSK)
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .timestamp()
+    )
+
+
+class Live:
+    def __init__(self, path):
+        self.diagnostics_dir = (
+            None
+            if str(path) == ":memory:"
+            else Path(path).resolve().parent / "diagnostics"
+        )
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(
+            path, timeout=10, check_same_thread=False, isolation_level=None
+        )
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+        self.db.executemany(
+            "INSERT OR IGNORE INTO drafts(amount) VALUES(?)",
+            [(n,) for n in market.LOTS],
+        )
+        self.info = {
+            "sales": 0,
+            "vs": 0,
+            "offers": None,
+            "partial": False,
+            "fp_error": "",
+            "vs_error": "",
+        }
+        self.pins = {}
+        self.refs = {}
+        self.views = {}
+        self.session_start = now()
+        self.halt = False
+        self.refresh = threading.Event()
+        self.ports = {}
+        self.active = set()
+        self.current = set()
+        self.notifications = []
+        # A previous process may have been interrupted between sending and observing a result.
+        self.sql(
+            "UPDATE phones SET online=0,phase='',guard=CASE WHEN job!='' THEN 1 ELSE guard END"
+        )
+        self.sql(
+            "UPDATE phones SET status='Фарм на паузе' WHERE job='' AND guard=0 AND status='Поиск подходящего стола'"
+        )
+        self.sql(
+            "UPDATE orders SET stage='review',note='Сверьте состояние после перезапуска',pending=0 WHERE state='paid' AND (pending=1 OR stage IN ('assigned','play') OR (stage='queue' AND mode='private'))"
+        )
+        for key in ("farm", "delivery", "chat"):
+            self.set(key, False)
+
+    def sql(self, statement, params=()):
+        with self.lock:
+            return [dict(r) for r in self.db.execute(statement, params)]
+
+    def one(self, statement, params=()):
+        rows = self.sql(statement, params)
+        return rows[0] if rows else {}
+
+    def config(self):
+        return {
+            **DEFAULTS,
+            **{
+                r["k"]: json.loads(r["value"])
+                for r in self.sql("SELECT * FROM options")
+            },
+        }
+
+    def set(self, key, value):
+        if key not in DEFAULTS:
+            raise ValueError("Настройка недоступна")
+        self.sql("INSERT OR REPLACE INTO options VALUES(?,?)", (key, json.dumps(value)))
+        if hasattr(self, "refresh") and key in ("farm", "delivery", "chat"):
+            self.refresh.set()
+
+    def log(self, line, notify=False):
+        with self.lock:
+            self.sql("INSERT INTO logs(ts,note) VALUES(?,?)", (now(), line[:320]))
+            self.sql("DELETE FROM logs WHERE id<=(SELECT MAX(id)-250 FROM logs)")
+            if notify:
+                self.notifications.append(line[:320])
+
+    def phone(self, pid):
+        return self.one("SELECT * FROM numbered_phones WHERE id=?", (pid,))
+
+    def removal_block(self, phone):
+        """Only an idle, disabled device missing from a healthy online list qualifies."""
+        if not phone or not phone["key"]:
+            return "Телефона уже нет в списке."
+        if phone["online"]:
+            return "Телефон снова в сети."
+        if self.info["vs_error"] or not self.info["vs"] or now() - self.info["vs"] > 90:
+            return "Дождитесь успешной синхронизации с VSPhone."
+        if (
+            phone["job"]
+            or phone["guard"]
+            or phone["oid"]
+            or phone["stake"]
+            or phone["started"] is not None
+            or phone["baseline"] is not None
+            or self.one(
+                "SELECT 1 FROM orders WHERE phone=? AND state='paid'", (phone["id"],)
+            )
+        ):
+            return "Сначала завершите задание и проверьте незакрытые заказы."
+        if phone["enabled"]:
+            return "Сначала отключите телефон."
+        return ""
+
+    def remove_phone(self, pid, expected_key):
+        """Forget the local device, reserving its ID for its historical records."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                phone = self.phone(pid)
+                reason = self.removal_block(phone)
+                if reason or phone["key"] != expected_key:
+                    self.db.rollback()
+                    return reason or "Список устройств изменился."
+                self.sql(
+                    "INSERT INTO removed_phones(id,key) VALUES(?,?)",
+                    (pid, expected_key),
+                )
+                self.sql("DELETE FROM phones WHERE id=?", (pid,))
+                self.log(
+                    f"Телефон {phone['display_number']} · {phone['suffix']} удалён из списка Трефы"
+                )
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+            self.refs.pop(pid, None)
+            self.views.pop(pid, None)
+            return ""
+
+    def manual_action(self, controller, payload):
+        with self.lock:
+            cfg = self.config()
+            if (
+                cfg["farm"]
+                or cfg["delivery"]
+                or self.one("SELECT 1 FROM phones WHERE job!='' AND guard=0")
+            ):
+                raise ValueError(
+                    "Сначала остановите автоматизацию через /pause в Telegram."
+                )
+            return controller.handle("action", payload)
+
+    def block(self, name, source):
+        if not (1 <= len(name) <= 28) or not norm(name):
+            raise ValueError("Проверьте ник")
+        self.sql(
+            "INSERT OR IGNORE INTO blocks(nick,norm,added,source) VALUES(?,?,?,?)",
+            (name, norm(name), now(), source),
+        )
+
+    def inventory(self):
+        raw = services.vs_request("userPadList")
+        rows = raw["list"] if isinstance(raw, dict) else raw
+        public = services.phones(rows)
+        if len(public) != len(rows):
+            raise ValueError("Устройства")
+        with self.lock:
+            # Never reuse the number in old Telegram buttons for a different phone.
+            removed = {
+                r["key"]: r["id"] for r in self.sql("SELECT * FROM removed_phones")
+            }
+            ids = {r["key"]: r["id"] for r in self.sql("SELECT id,key FROM phones")}
+            last_id = max([0, *ids.values(), *removed.values()])
+            self.sql("UPDATE phones SET online=0")
+            refs = {}
+            for item, row in zip(public, rows):
+                code = row["padCode"]
+                key = identifier(code)
+                online = int(item["status"] == "100")
+                if key in removed and not online:
+                    continue
+                if key not in ids:
+                    if key in removed:
+                        ids[key] = removed[key]
+                    else:
+                        last_id += 1
+                        ids[key] = last_id
+                pid = ids[key]
+                self.sql(
+                    """INSERT INTO phones(id,key,suffix,online,expires) VALUES(?,?,?,?,?)
+                ON CONFLICT(key) DO UPDATE SET online=excluded.online,expires=excluded.expires""",
+                    (pid, key, item["code"], online, item["expires"]),
+                )
+                if key in removed:
+                    self.sql("DELETE FROM removed_phones WHERE key=?", (key,))
+                    removed.pop(key)
+                refs[pid] = code
+            self.refs = refs
+            self.info.update(vs=now(), vs_error="")
+
+    def order(self, oid):
+        return self.one("SELECT * FROM orders WHERE oid=?", (oid,))
+
+    def update_order(self, oid, **fields):
+        if not fields or not fields.keys() <= {
+            "stage",
+            "note",
+            "phone",
+            "stake",
+            "wallet",
+            "verified",
+            "lastmsg",
+            "nick",
+            "pending",
+        }:
+            raise ValueError("Поля заказа")
+        self.sql(
+            "UPDATE orders SET "
+            + ",".join(k + "=?" for k in fields)
+            + ", touched=? WHERE oid=?",
+            (*fields.values(), now(), oid),
+        )
+
+    def review(self, oid, reason):
+        with self.lock:
+            if self.order(oid).get("state") != "paid":
+                return
+            self.pins.pop(oid, None)
+            self.update_order(oid, stage="review", note=reason, pending=0)
+            self.sql("UPDATE phones SET guard=1,status=? WHERE oid=?", (reason, oid))
+            self.log(f"Заказ #{oid} · {reason}", True)
+
+    def ingest(self, rows, partial=False):
+        with self.lock:
+            cfg = self.config()
+            for r in rows:
+                oid = r["oid"]
+                old = self.order(oid)
+                ts = r["ts"]
+                if not old:
+                    stage = (
+                        "new"
+                        if r["amount"] and r["uid"] and ts and r["kopecks"] is not None
+                        else "review"
+                    )
+                    if r["state"] != "paid":
+                        stage = "archive"
+                    self.sql(
+                        """INSERT INTO orders(oid,buyer,uid,ts,amount,kopecks,state,stage,mode,touched)
+                            VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            oid,
+                            r["buyer"],
+                            r["uid"],
+                            ts,
+                            r["amount"],
+                            r["kopecks"],
+                            r["state"],
+                            stage,
+                            cfg["mode"],
+                            now(),
+                        ),
+                    )
+                    if r["state"] == "paid":
+                        self.log(
+                            f"FunPay · оплата #{oid} · {r['amount'] or 'проверьте номинал'}",
+                            True,
+                        )
+                else:
+                    if r["state"] != old["state"]:
+                        self.sql(
+                            "UPDATE orders SET state=?, stage='archive',pending=0 WHERE oid=?",
+                            (r["state"], oid),
+                        )
+                        self.pins.pop(oid, None)
+                        if old["phone"]:
+                            self.sql(
+                                "UPDATE phones SET guard=1,status='Статус заказа изменился',oid='' WHERE oid=?",
+                                (oid,),
+                            )
+                    elif (
+                        r["state"] == "paid"
+                        and old["stage"] != "review"
+                        and (r["amount"], r["uid"], r["kopecks"])
+                        != (old["amount"], old["uid"], old["kopecks"])
+                    ):
+                        self.review(oid, "Изменились реквизиты заказа")
+                if not ts or r["kopecks"] is None:
+                    partial = True
+            self.current = {r["oid"] for r in rows if r["state"] == "paid"}
+            self.info.update(sales=now(), partial=partial, fp_error="")
+
+    def sales(self):
+        self.ingest(*market.poll(now()))
+
+    def can_contact(self, oid):
+        row = self.order(oid)
+        return bool(
+            self.config()["chat"]
+            and row.get("state") == "paid"
+            and not row["pending"]
+            and oid in getattr(self, "current", set())
+            and now() - self.info["sales"] < 90
+            and not self.info["fp_error"]
+        )
+
+    def contact(self, oid):
+        """Use a durable pending marker. A timeout is never a reason to send twice."""
+        if not self.can_contact(oid):
+            return
+        order = self.order(oid)
+        if (
+            self.one(
+                "SELECT COUNT(*) AS n FROM orders WHERE state='paid' AND uid=?",
+                (order["uid"],),
+            )["n"]
+            != 1
+        ):
+            self.review(oid, "Несколько оплат одного покупателя")
+            return
+        msgs, send = market.chat_for(order)
+        mid = max([m[0] for m in msgs] + [order["lastmsg"]])
+        if order["stage"] == "progress":
+            total = order["verified"]
+            full = total >= order["amount"]
+            if full:
+                update = {"stage": "receipt"}
+                text = f"По результатам партий начислено {total} кредитов. Проверьте баланс и подтвердите заказ на https://funpay.com/orders/{oid}/"
+            elif order["mode"] == "private":
+                update = {"stage": "room"}
+                text = f"Передано {total} из {order['amount']}. Пришлите ставку и код следующего стола через |."
+            else:
+                update = {"stage": "queue"}
+                text = f"Передано {total} из {order['amount']} кредитов. Ожидайте следующего приглашения."
+        elif order["stage"] == "new":
+            update = {"stage": "nick"}
+            text = f"Оплата #{oid} принята. К выдаче {order['amount']:,} кредитов. Укажите точный ник в игре.".replace(
+                ",", " "
+            )
+        elif order["stage"] == "assigned":
+            p = self.phone(order["phone"])
+            if not self.config()["delivery"] or not p or not p["online"] or p["guard"]:
+                return
+            if order["mode"] == "invite":
+                text = f"Ваша очередь. Сервер «{self.config()['server']}». Добавьте в друзья игрока {p['nick']}. Примите приглашение и нажмите «Готов»."
+            else:
+                text = "Ваша очередь. Оставайтесь в приватной комнате до конца партии."
+            update = {"stage": "play"}
+        else:
+            answers = [
+                m for m in msgs if m[0] > order["lastmsg"] and m[1] == order["uid"]
+            ]
+            if not answers:
+                return
+            mid, _, body = answers[0]
+            decision = market.reply(order, body)
+            if not decision:
+                self.update_order(
+                    oid, lastmsg=mid, note="Ответ не распознан. Проверьте чат."
+                )
+                return
+            update, text = decision
+        with self.lock:
+            if not self.can_contact(oid) or self.order(oid)["stage"] != order["stage"]:
+                return
+            self.update_order(oid, pending=1)
+        try:
+            send(text)
+            with self.lock:
+                latest = self.order(oid)
+                if latest["state"] != "paid" or latest["stage"] != order["stage"]:
+                    return
+                if "pin" in update:
+                    self.pins[oid] = update.pop("pin")
+                self.update_order(oid, **update, lastmsg=mid, note="", pending=0)
+        except Exception:  # noqa: BLE001 - never retry a write with an unknown outcome
+            self.review(oid, "Нет подтверждения отправки. Проверьте чат")
+
+    def readiness(self):
+        """Check each phone independently. Balances cannot be pooled for one order."""
+        with self.lock:
+            cfg = self.config()
+            issues, details, usable = [], [], 0
+            invite = cfg["mode"] == "invite"
+            if self.info["fp_error"] or now() - self.info["sales"] >= 90:
+                issues.append("Обновите данные FunPay.")
+            if self.info["vs_error"] or now() - self.info["vs"] >= 100:
+                issues.append("Обновите данные VSPhone.")
+            if invite and not cfg["server"]:
+                issues.append("Укажите игровой сервер в настройках.")
+            minimum = market.LOTS[0] + cfg["reserve"]
+            for p in self.sql(
+                "SELECT * FROM numbered_phones WHERE online=1 ORDER BY id"
+            ):
+                notes = []
+                if not p["enabled"]:
+                    notes.append("не выбран")
+                if p["guard"] or p["job"]:
+                    notes.append("нужна сверка" if p["guard"] else "занят")
+                if invite and not p["nick"]:
+                    notes.append("задайте ник")
+                if (
+                    p["balance"] is None
+                    or p["phase"] != "profile"
+                    or now() - (p["seen"] or 0) > 90
+                ):
+                    notes.append("откройте профиль и прочитайте экран")
+                elif p["balance"] < minimum:
+                    shortage = f"{minimum - p['balance']:,}".replace(",", " ")
+                    notes.append(f"не хватает {shortage} кр.")
+                if not notes:
+                    usable += 1
+                details.append(
+                    f"Телефон {p['display_number']}  ·  "
+                    + (", ".join(notes) or "базовые условия выполнены")
+                )
+            if not usable:
+                issues.append("Нет свободного телефона для минимального заказа.")
+            return issues, details
+
+    def waiting_for(self, phone):
+        cfg = self.config()
+        if not cfg["delivery"] or phone["balance"] is None:
+            return False
+        return any(
+            self.can_contact(row["oid"])
+            and phone["balance"] - cfg["reserve"] >= row["amount"] - row["verified"]
+            and (row["mode"] == "private" or (phone["nick"] and cfg["server"]))
+            for row in self.sql(
+                "SELECT * FROM orders WHERE stage='queue' AND state='paid'"
+            )
+        )
+
+    def allocate(self):
+        with self.lock:
+            cfg = self.config()
+            if not cfg["delivery"] or not cfg["chat"]:
+                return
+            for row in self.sql(
+                "SELECT * FROM orders WHERE state='paid' AND stage='queue' ORDER BY ts"
+            ):
+                oid = row["oid"]
+                if not self.can_contact(oid):
+                    continue
+                choices = [
+                    s
+                    for s in market.STAKES
+                    if s <= min(row["wallet"], row["amount"] - row["verified"])
+                ]
+                if row["mode"] == "private":
+                    if oid not in self.pins or row["stake"] not in choices:
+                        self.review(oid, "Проверьте код комнаты и остаток к выдаче")
+                        continue
+                    choices = [row["stake"]]
+                if not choices:
+                    self.review(
+                        oid,
+                        "Недостаточен баланс покупателя или остаток меньше минимальной ставки",
+                    )
+                    continue
+                for p in self.sql(
+                    "SELECT * FROM phones WHERE online=1 AND guard=0 AND enabled=1 AND job='' AND phase='profile' AND seen>=? ORDER BY balance DESC",
+                    (now() - 90,),
+                ):
+                    if (
+                        p["balance"] is None
+                        or p["balance"] - cfg["reserve"]
+                        < row["amount"] - row["verified"]
+                        or (
+                            row["mode"] == "invite"
+                            and (not p["nick"] or not cfg["server"])
+                        )
+                    ):
+                        continue
+                    self.db.execute("BEGIN IMMEDIATE")
+                    try:
+                        self.update_order(
+                            oid, stage="assigned", phone=p["id"], stake=choices[-1]
+                        )
+                        self.sql(
+                            "UPDATE phones SET job='delivery',oid=?,stake=?,opponent=?,changed=? WHERE id=?",
+                            (oid, choices[-1], row["nick"], now(), p["id"]),
+                        )
+                        self.db.commit()
+                    except Exception:
+                        self.db.rollback()
+                        raise
+                    break
+
+    def record(self, pid, delta, net=None):
+        with self.lock:
+            p = self.phone(pid)
+            if not p or not p["started"]:
+                return
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.sql(
+                    "INSERT INTO games(phone,ts,seconds,delta,opponent,oid) VALUES(?,?,?,?,?,?)",
+                    (
+                        pid,
+                        now(),
+                        max(0, now() - p["started"]),
+                        delta,
+                        norm(p["opponent"]),
+                        p["oid"],
+                    ),
+                )
+                self.sql(
+                    "UPDATE phones SET started=NULL,job='',oid='',opponent='',stake=0,baseline=NULL,status='Партия завершена' WHERE id=?",
+                    (pid,),
+                )
+                if p["oid"]:
+                    order = self.order(p["oid"])
+                    if (
+                        order["state"] == "paid"
+                        and order["stage"] == "play"
+                        and order["phone"] == pid
+                        and type(net) is int
+                        and 0 < net <= -delta
+                        and -delta == p["stake"]
+                        and net <= order["amount"] - order["verified"]
+                    ):
+                        self.update_order(
+                            p["oid"],
+                            verified=order["verified"] + net,
+                            wallet=order["wallet"] + net,
+                            stage="progress",
+                            phone=None,
+                            note="",
+                        )
+                        self.sql("UPDATE phones SET guard=0 WHERE id=?", (pid,))
+                    else:
+                        self.update_order(
+                            p["oid"],
+                            stage="review",
+                            note="Нет точного подтверждения выигрыша",
+                        )
+                        self.sql(
+                            "UPDATE phones SET guard=1,oid=?,status='Сверьте заказ' WHERE id=?",
+                            (p["oid"], pid),
+                        )
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+            if p["oid"]:
+                order = self.order(p["oid"])
+                self.log(
+                    f"Заказ #{p['oid']} · "
+                    + (
+                        "нужна сверка"
+                        if order["stage"] == "review"
+                        else f"передано {order['verified']} из {order['amount']}"
+                    ),
+                    True,
+                )
+            elif delta < 0 and p["opponent"] and self.config()["auto_block"]:
+                stats = self.one(
+                    "SELECT sum(delta<0) l,sum(delta>0) w FROM games WHERE opponent=? AND oid=''",
+                    (norm(p["opponent"]),),
+                )
+                if stats["l"] >= self.config()["losses"] and stats["l"] > stats["w"]:
+                    self.block(p["opponent"], "бот")
+
+    def stats(self, start):
+        sums = self.one(
+            """SELECT count(*) n,coalesce(sum(kopecks),0) money,coalesce(sum(amount),0) credits
+          FROM orders WHERE ts>=? AND state='closed'""",
+            (start,),
+        )
+        games = self.one(
+            """SELECT count(*) games,coalesce(sum(delta>0),0) wins,coalesce(sum(max(delta,0)),0) won,
+           coalesce(sum(min(delta,0)),0) lost,coalesce(sum(delta),0) total,coalesce(sum(seconds),0) seconds
+           FROM games WHERE ts>=? AND oid=''""",
+            (start,),
+        )
+        return dict(**sums, **games)
+
+    def summary(self):
+        with self.lock:
+            day = day_start()
+            rows = self.sql(
+                """SELECT id,display_number,suffix,online,enabled,expires,balance,seen,coins,phase,status,job,stake,guard,
+                  (SELECT coalesce(sum(delta),0) FROM games g WHERE g.phone=p.id AND oid='' AND ts>=?) gain
+                  FROM numbered_phones p ORDER BY id""",
+                (day,),
+            )
+            cnt = self.one(
+                "SELECT count(*) pending,coalesce(sum(stage='review'),0) review FROM orders WHERE state='paid'"
+            )
+            return {
+                **self.info,
+                **cnt,
+                "phones": rows,
+                "today": self.stats(day),
+                "week": self.stats(day - 6 * 86400),
+                "drafts": self.one("SELECT count(*) n FROM drafts WHERE selected=1")[
+                    "n"
+                ],
+                "farm": self.config()["farm"],
+                "delivery": self.config()["delivery"],
+                "chat": self.config()["chat"],
+            }
+
+    def start_monitors(self, stop):
+        import live_phone
+
+        with self.lock:
+            for p in self.sql("SELECT id FROM phones WHERE online=1"):
+                pid = p["id"]
+                if pid in self.active or pid not in self.refs:
+                    continue
+                self.active.add(pid)
+                try:
+                    threading.Thread(
+                        name=f"VSPhone-{pid}",
+                        target=live_phone.monitor,
+                        args=(self, stop, pid, self.refs[pid]),
+                        daemon=True,
+                    ).start()
+                except (RuntimeError, OSError):
+                    # A failed launch must not reserve this device forever
+                    # or prevent starting the rest of the available phones.
+                    self.active.discard(pid)
+                    self.sql(
+                        "UPDATE phones SET status='Повторяю запуск наблюдения' WHERE id=? AND guard=0 AND job=''",
+                        (pid,),
+                    )
+
+    def watch(self, stop):
+        next_sales = next_vs = next_lots = next_chat = 0
+        vs_delay = 1
+        while not stop.is_set():
+            force = self.refresh.is_set()
+            self.refresh.clear()
+            if services.connected()["vs"] and (force or now() >= next_vs):
+                try:
+                    self.inventory()
+                except Exception:  # noqa: BLE001 - fail closed on provider or parsing errors
+                    self.info["vs_error"] = "Нет связи с VSPhone"
+                    self.sql("UPDATE phones SET online=0")
+                    next_vs = now() + vs_delay
+                    vs_delay = min(vs_delay * 2, 15)
+                else:
+                    vs_delay = 1
+                    offline_game = self.one(
+                        "SELECT 1 FROM phones WHERE job='farm' AND online=0 AND (guard=0 OR status=?)",
+                        (TRIAL_STATUS,),
+                    )
+                    next_vs = now() + (3 if offline_game else 45)
+            if services.connected()["funpay"] and (force or now() >= next_sales):
+                try:
+                    self.sales()
+                except Exception:  # noqa: BLE001 - keep other providers running
+                    self.info["fp_error"] = "Продажи не обновлены"
+                next_sales = now() + 45
+            if services.connected()["funpay"] and (force or now() >= next_lots):
+                try:
+                    self.info["offers"] = market.count_offers()
+                except Exception:  # noqa: BLE001 - missing counts are displayed as unknown
+                    self.info["offers"] = None
+                next_lots = now() + 300
+            try:
+                self.start_monitors(stop)
+                if self.config()["chat"] and now() >= next_chat:
+                    self.allocate()
+                    for row in self.sql(
+                        "SELECT oid FROM orders WHERE state='paid' AND stage IN ('new','nick','nick_ok','balance','balance_ok','room','assigned','progress') ORDER BY touched LIMIT 8"
+                    ):
+                        if stop.is_set():
+                            break
+                        try:
+                            self.sql(
+                                "UPDATE orders SET touched=? WHERE oid=?",
+                                (now(), row["oid"]),
+                            )
+                            self.contact(row["oid"])
+                        except Exception:  # noqa: BLE001 - isolate buyer-specific errors
+                            self.update_order(
+                                row["oid"], note="Не удалось проверить чат покупателя"
+                            )
+                    next_chat = now() + 10
+            except Exception:  # noqa: BLE001 - stop processing until next successful poll
+                self.info["fp_error"] = "Проверьте обработку заказов"
+            stop.wait(1)
+
+
+def run(live, stop, health):
+    import live_ui
+
+    threading.Thread(target=live.watch, args=(stop,), daemon=True).start()
+    while not stop.is_set():
+        health["live"] = live.summary()
+        if services.connected()["telegram"]:
+            live_ui.poll(live, stop, health)
+        else:
+            stop.wait(3)

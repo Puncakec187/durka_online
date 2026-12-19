@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Трефа · Панель управления</title>
+<meta name="trefa" content="{{TOKEN}}"><link rel="icon" href="/mark.svg">
+<link rel="stylesheet" href="/style.css"><script defer src="/view.js"></script><script defer src="/phone.js"></script>
+</head><body>
+<aside>
+ <div class="brand"><img src="/mark.svg" alt="" width="40" height="40">Трефа</div>
+ <div class="eyebrow menuhead">Управление</div><nav id="nav"></nav>
+ <div class="bottom"><div class="local"><i class="dot"></i><b id="online">Подключение</b></div><small>Панель на этом ПК · v0.3</small></div>
+</aside>
+<main>
+<header><div class="crumb"><span id="mode">Симуляция</span><span id="clock"></span></div>
+<div class="tools"><button id="run" class="outline" disabled>Запуск</button><button class="primary" data-act="create" id="new" disabled>Тестовый заказ</button></div>
+</header>
+<section class="top"><div><h1 id="page">Обзор</h1><p id="subtitle"></p></div></section>
+<div id="alert" role="alert" hidden></div>
+<div id="content" aria-live="off"><p>Загружаем данные…</p></div>
+</main>
+<dialog id="modal"><div id="body"></div></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>

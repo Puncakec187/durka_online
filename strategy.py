@@ -1,0 +1,584 @@
+"""Use public cards only. Memory belongs to one game on one phone."""
+
+from functools import cache
+from itertools import pairwise
+
+from cards import RANKS, SUITS, beats, visible_moves
+from turn_history import OwnPlays
+
+PACK = frozenset(r + s for r in RANKS for s in SUITS)
+SEARCH_LIMIT = 1200
+
+
+class HandMemory:
+    """Track card identities, never screen coordinates, within a single deal."""
+
+    def __init__(self):
+        self.order = ()
+        self.seen = set()
+        self.confirmed = set()
+        self.expected = None
+
+    def played(self, state, point):
+        """Predict the change, then require the next fan to show it."""
+        if not self.order or tuple(state.get("hand", ())) != self.order:
+            self.__init__()
+            return
+        if len(point) == 4:
+            moved = [
+                c
+                for c, xy in state.get("centers", {}).items()
+                if tuple(xy) == point[:2]
+            ]
+            if len(moved) != 1 or moved[0] not in self.order:
+                self.__init__()
+                return
+            self.expected = set(self.order) - set(moved)
+            self.seen.discard(moved[0])
+            self.confirmed.discard(moved[0])
+        elif state.get("action") == "take" and tuple(state.get("button", ())) == point:
+            table = {c for pair in state["piles"] for c in pair if c}
+            self.expected = set(self.order) | table
+
+    def _restore(self, state, hand, table):
+        gap = state.get("hand_gap")
+        if (
+            not isinstance(gap, dict)
+            or not self.confirmed
+            or state.get("throw_suits")
+            or state.get("action") not in ("lead", "take", "done", "pass")
+        ):
+            return False
+        unknown = [i for i, c in enumerate(hand) if c not in PACK]
+        if unknown != [gap.get("index")]:
+            return False
+        index = unknown[0]
+        partial = hand[index]
+        if len(partial) != 2 or partial.count("?") != 1:
+            return False
+        expected = set(self.order) if self.expected is None else self.expected
+        visible = set(hand) - {partial}
+        missing = expected - visible
+        if (
+            len(expected) != len(hand)
+            or len(visible) != len(hand) - 1
+            or len(missing) != 1
+            or table & expected
+            or not table <= PACK
+            or set(state.get("centers", {})) != visible
+        ):
+            return False
+        card = next(iter(missing))
+        if card not in self.confirmed or any(
+            x != "?" and x != y for x, y in zip(partial, card)
+        ):
+            return False
+        # A played card must actually be on the table. An unseen draw is not
+        # evidence that a replacement card has the same face as the old one.
+        old = set(self.order)
+        if not (old - expected) <= table:
+            return False
+        restored = list(hand)
+        restored[index] = card
+        if [c for c in restored if c in old] != [
+            c for c in self.order if c in expected
+        ]:
+            return False
+        centers = {**state["centers"], card: gap.get("point")}
+        points = [centers[c] for c in restored]
+        if any(
+            not isinstance(p, (list, tuple))
+            or len(p) != 2
+            or not all(isinstance(v, int) and v > 0 for v in p)
+            for p in [*points, gap.get("button")]
+        ):
+            return False
+        if any(b[0] <= a[0] for a, b in pairwise(points)):
+            return False
+        state["hand"] = restored
+        state["centers"] = centers
+        state["button"] = gap["button"]
+        state["moves"] = visible_moves(
+            restored,
+            state["piles"],
+            state["trump"],
+            state["action"],
+            transfer=gap.get("transfer", False),
+        )
+        state["restored_card"] = card
+        state["uncertain"] = False
+        state.pop("cover_only", None)
+        state.pop("cover_cards", None)
+        return True
+
+    def _defence_sources(self, state, hand, table):
+        """Recover two obscured corners in a confirmed, unchanged large fan."""
+        gaps = state.get("defence_gaps")
+        if (
+            not isinstance(gaps, dict)
+            or state.get("action") != "take"
+            or len(hand) < 10
+            or len(hand) != len(self.order)
+            or self.expected is not None
+            or not set(self.order) <= self.confirmed
+            or not table <= PACK
+            or table.intersection(self.order)
+        ):
+            return
+        indices = [i for i, card in enumerate(hand) if card not in PACK]
+        if len(indices) != 2 or set(indices) != set(gaps):
+            return
+        for current, previous in zip(hand, self.order):
+            if (
+                len(current) != 2
+                or current.count("?") > 1
+                or any(a != "?" and a != b for a, b in zip(current, previous))
+            ):
+                return
+        centers = dict(state.get("centers", {}))
+        if set(centers) != set(hand).intersection(PACK):
+            return
+        for i in indices:
+            centers[self.order[i]] = gaps[i]
+        points = [centers[c] for c in self.order]
+        if any(
+            not isinstance(pt, (tuple, list))
+            or len(pt) != 2
+            or not all(type(v) is int and v > 0 for v in pt)
+            for pt in points
+        ) or any(a[0] >= b[0] for a, b in pairwise(points)):
+            return
+        # This is not a full read. Never allow Take, store inferred cards
+        # as another sighting or make them available for attacks.
+        moves = visible_moves(self.order, state["piles"], state["trump"], "take")
+        if not moves:
+            return
+        state.update(
+            hand=list(self.order),
+            centers=centers,
+            cover_only=True,
+            cover_cards=list(self.order),
+            moves=moves,
+            restored_sources=[self.order[i] for i in indices],
+        )
+
+    def observe(self, state):
+        hand = tuple(state.get("hand", ()))
+        table = {c for pair in state.get("piles", ()) for c in pair if c}
+        if state.get("uncertain", True):
+            # A card seen on the table cannot fill a later hole in the fan.
+            self.seen.difference_update(table)
+            self.confirmed.difference_update(table)
+            if state.get("defence_gaps"):
+                self._defence_sources(state, hand, table)
+                return
+            if not self._restore(state, hand, table):
+                return
+            hand = tuple(state["hand"])
+        current = set(hand)
+        if (
+            not hand
+            or len(hand) != len(current)
+            or not current <= PACK
+            or current & table
+            or not table <= PACK
+        ):
+            self.__init__()
+            return
+        # During Take the opponent can add cards before our fan changes.
+        if self.expected is not None and current == set(self.order):
+            if (
+                self.expected > current
+                and state.get("action") == "wait"
+                and self.expected - current <= table
+            ):
+                self.expected.update(table)
+            return
+        direct = current - {state.get("restored_card")}
+        self.confirmed = (self.confirmed & current) | (self.seen & direct)
+        self.seen = direct
+        self.order = hand
+        self.expected = None
+
+
+class TableMemory:
+    """Track discards and confirmed pickups in one two-player game."""
+
+    def __init__(self):
+        self.trump = None
+        self.role = None
+        self.pairs = set()
+        self.out = set()
+        self.pickup = set()
+        self.known = set()
+        self.hand = HandMemory()
+        self.own = OwnPlays()
+        self.epoch = None
+        self.last_attack = None
+
+    def played(self, state, point, *, rejected=False):
+        verified = (
+            self.hand.order == tuple(state.get("hand", ()))
+            and set(self.hand.order) == self.hand.confirmed
+        )
+        self.own.sent(state, point, rejected=rejected, verified=verified)
+        if not rejected:
+            self.hand.played(state, point)
+
+    def observe(self, state, *, epoch=0):
+        if state.get("phase") != "table" or state.get("action") == "ready":
+            self.__init__()
+            return
+        trump = state.get("trump")
+        if trump not in tuple(SUITS):
+            if state.get("piles") == [] or state.get("action") == "lead":
+                self.own = OwnPlays()
+            return
+        if self.trump != trump:
+            self.__init__()
+            self.trump = trump
+        if self.epoch != epoch:
+            self.hand = HandMemory()
+            self.own = OwnPlays()
+            self.epoch = epoch
+            self.last_attack = None
+        self.own.observe(state, discarded=self.out)
+        if state.get("rejected_card"):
+            # The swipe never removed the card. Cancel the expected change.
+            self.hand.expected = None
+        self.hand.observe(state)
+        # Delay an expensive trump for one extra observation only. The
+        # normal two-frame check still applies to the actual drag.
+        if state.get("action") == "take" and state.get("piles"):
+            attack = tuple(tuple(pair) for pair in state["piles"])
+            if (
+                state.get("cover_only")
+                and len(state.get("hand", ())) >= 10
+                and attack != self.last_attack
+                and not state.get("restored_sources")
+            ):
+                state["check_trump"] = True
+            self.last_attack = attack
+        else:
+            self.last_attack = None
+        # A legal recolouring still cannot bring back a discarded card.
+        if (
+            state.get("suspect_cover")
+            and state.get("throw_suits")
+            and any(
+                b and b[1] == "?" and b[0] + state["throw_suits"] in self.out
+                for _, b in state["piles"]
+            )
+        ):
+            state.pop("throw_suits", None)
+            state.pop("button", None)
+            state["moves"] = []
+        if state.get("uncertain", True):
+            return
+        hand = state.get("hand", ())
+        piles = state.get("piles", ())
+        visible = {c for pair in piles for c in pair if c}
+        if not hand or not visible.issubset(PACK) or not PACK.issuperset(hand):
+            return
+        action = state["action"]
+        role = {
+            "lead": "attack",
+            "done": "attack",
+            "pass": "attack",
+            "take": "defend",
+        }.get(action)
+        if role and self.role != role:
+            self.out.update(self.pairs)
+            self.pairs.clear()
+            self.role = role
+        # A pickup or another lead is not evidence that the earlier cards left play.
+        if action == "pass":
+            # Only a later lead by us confirms that the defender picked up.
+            self.pickup = visible
+        elif action == "lead":
+            self.known.update(self.pickup)
+            self.pickup.clear()
+        elif role == "defend":
+            self.pickup.clear()
+        if action in ("pass", "lead"):
+            self.pairs.clear()
+        elif piles and self.role:
+            self.pairs = {
+                card for a, b in piles if b and beats(b, a, trump) for card in (a, b)
+            }
+        # A pickup hidden by dropped frames can explain an apparent replay.
+        # A confirmed own card discarded on a role change, however, cannot
+        # be the only reason to throw a matching rank on a later attack.
+        conflict = self.out.intersection(visible, self.own.confirmed)
+        if conflict and action in ("done", "pass"):
+            state["discard_conflict"] = tuple(sorted(conflict))
+        self.out.difference_update(visible - conflict, hand)
+        self.known.difference_update(self.out, visible, hand)
+        state["discarded"] = tuple(sorted(self.out - conflict))
+        state["opponent_known"] = tuple(sorted(self.known))
+
+
+def opening(hand, trump, empty, discarded=(), known=()):
+    """Prefer a cheap pair we can actually continue. Save trumps for last."""
+    late = empty is True
+    pool = [c for c in hand if c[1] != trump] or list(hand)
+    ranks = "".join(c[0] for c in (hand if late else pool))
+    unavailable = set(discarded).union(hand)
+
+    def score(card):
+        rank = RANKS.index(card[0])
+        extra = ranks.count(card[0]) - 1
+        cost = rank - extra * (8 if late else 7)
+        if not late and card[1] != trump:
+            # Prefer a suit with fewer cheap answers. Cards the defender
+            # demonstrably picked up weigh more than merely unseen cards.
+            replies = [
+                r + card[1] for r in RANKS[rank + 1 :] if r + card[1] not in unavailable
+            ]
+            cost += (len(replies) + 2 * sum(c in known for c in replies)) / 5
+        if (
+            late
+            and card[1] != trump
+            and all(r + card[1] in unavailable for r in RANKS[rank + 1 :])
+        ):
+            # No known higher card in the same suit can still be in play.
+            cost -= 5
+        return cost, rank
+
+    return min(pool, key=score)
+
+
+def throw_in(options, hand, trump, empty, taking, *, piles=(), discarded=()):
+    card = min(options, key=lambda c: (c[1] == trump, RANKS.index(c[0])))
+    # Keep the last trumps during the draw phase. A spare low trump may still
+    # press an opponent who is defending, but never donate it after a pickup.
+    if (
+        empty is False
+        and card[1] == trump
+        and (taking or card[0] not in "678" or sum(c[1] == trump for c in hand) < 3)
+    ):
+        return None
+    table = tuple(c for pair in piles for c in pair if c)
+    if empty is True and discarded and table:
+        them = PACK.difference(discarded, hand, table)
+        if 1 <= len(them) <= 8:
+            free = min(6 - len(piles), len(them) - sum(b is None for a, b in piles))
+            if free <= 0:
+                return None
+            scores = _late_scores(
+                hand, them, trump, [*options, None], table, free, taking
+            )
+            if scores:
+                # When a pickup is inevitable, don't give away a master trump
+                # unless the extra card improves the result or goes out.
+                keep = taking and card[1] == trump and len(hand) > 1
+                return max(
+                    scores,
+                    key=lambda c: (
+                        scores[c],
+                        keep and c is None,
+                        c == card,
+                        c is not None,
+                    ),
+                )
+    return card
+
+
+class _SearchLimit(Exception):
+    pass
+
+
+def _late_scores(
+    hand, unseen, trump, choices, table=(), room=None, taking=False, *, defending=False
+):
+    """Two-player no-draw search. Score only complete searches, never a partial tree."""
+    if len(hand) + len(unseen) > 12:
+        return {}
+    us, them = frozenset(hand), frozenset(unseen)
+    board = frozenset(table)
+    if room is None:
+        room = min(6, len(them))
+    budget = SEARCH_LIMIT
+
+    def finish(a, b, laid, took):
+        if not a:
+            return 1 if took or b else 0
+        if took:
+            return play(a, b | laid, frozenset(), min(6, len(b) + len(laid)), False)
+        if not b:
+            return -1
+        return -play(b, a, frozenset(), min(6, len(a)), False)
+
+    def place(a, b, laid, slots, took, c):
+        if c is None:
+            return finish(a, b, laid, took)
+        rest, pile = a - {c}, laid | {c}
+        if not took:
+            worst = None
+            for d in sorted(b):
+                if beats(d, c, trump):
+                    score = play(rest, b - {d}, pile | {d}, slots - 1, False)
+                    if score == -1:
+                        return -1
+                    worst = score if worst is None else min(worst, score)
+            if worst is not None:
+                return worst
+        return play(rest, b, pile, slots - 1, True)
+
+    @cache
+    def play(a, b, laid, slots, took):
+        nonlocal budget
+        budget -= 1
+        if budget < 0:
+            raise _SearchLimit
+        if not a or not b or slots <= 0:
+            return finish(a, b, laid, took)
+        best = finish(a, b, laid, took) if laid else -1
+        ranks = {c[0] for c in laid}
+        for c in sorted(a):
+            if best == 1:
+                break
+            if not laid or c[0] in ranks:
+                best = max(best, place(a, b, laid, slots, took, c))
+        return best
+
+    try:
+        if defending:
+            remaining = min(6 - (len(table) + 1) // 2, len(us) - 1)
+            return {
+                c: -play(them, us - {c}, board | {c}, remaining, False) for c in choices
+            }
+        return {c: place(us, them, board, room, taking, c) for c in choices}
+    except _SearchLimit:
+        return {}
+    finally:
+        play.cache_clear()
+
+
+def _projection(us, them, trump, first, paired=False, covered=()):
+    """Short no-draw continuation assuming a low-card reply, never a source of legal moves."""
+    a, b = list(us), list(them)
+    ours = not covered
+    if covered:
+        a, b = b, a
+    for depth in range(12):
+        table = list(covered) if not depth else []
+        took = False
+        used = len(table) // 2
+        for i in range(used, min(6, len(b) + used)):
+            if not a:
+                break
+            if not i and first:
+                card = first
+                first = None
+            elif not i and (ours or paired):
+                card = opening(a, trump, True)
+            else:
+                ranks = {x[0] for x in table}
+                available = [c for c in a if not i or c[0] in ranks]
+                if not available:
+                    break
+                card = min(available, key=lambda c: (c[1] == trump, RANKS.index(c[0])))
+            a.remove(card)
+            table.append(card)
+            if not took:
+                options = [c for c in b if beats(c, card, trump)]
+                if options:
+                    cover = min(
+                        options, key=lambda c: (c[1] == trump, RANKS.index(c[0]))
+                    )
+                    b.remove(cover)
+                    table.append(cover)
+                else:
+                    took = True
+        if took:
+            b.extend(table)
+        if not a or not b:
+            score = int(not a) - int(not b)
+            return score if ours else -score
+        if not took:
+            a, b = b, a
+            ours = not ours
+    return 0
+
+
+def _threats(hand, card, trump, defending, possible):
+    """Immediate legal throw-ins which the remaining hand could not cover."""
+    if not defending or len(defending) >= 11 or len(hand) == 1:
+        return 0
+    ranks = {c[0] for c in defending} | {card[0]}
+    return sum(
+        c[0] in ranks and not any(h != card and beats(h, c, trump) for h in hand)
+        for c in possible
+    )
+
+
+def keep_trump(hand, trump, attack, discarded):
+    """Draw phase, one fresh attack, only trump covers available."""
+    return (
+        3 <= len(hand) <= 8
+        and len(discarded) < 24
+        and attack[1] != trump
+        and attack[0] in "JQKA"
+    )
+
+
+def plan(hand, trump, empty, discarded, *, defending=(), options=None, known=()):
+    """Rank legal actions using public information and the cost of the next reply."""
+    if options is None:
+        options = hand
+        default = opening(hand, trump, empty, discarded, known)
+    else:
+        # A rank already on the table adds no new throw-in opportunity.
+        # Each copy in sight also reduces the number an opponent can hold.
+        # Keep suit priority and known unanswerable replies ahead of this
+        # heuristic. Do not apply it to a partially observed stock.
+        ranks = ""
+        on_table = set()
+        if empty is False and len(options) > 1:
+            ranks = "".join(c[0] for c in set(discarded).union(hand, defending))
+            on_table = {c[0] for c in defending}
+
+        default = min(
+            options,
+            key=lambda c: (
+                c[1] == trump,
+                _threats(hand, c, trump, defending, known) if known else 0,
+                10 * RANKS.index(c[0]) - 21 * (ranks.count(c[0]) + (c[0] in on_table)),
+            ),
+        )
+    if not empty or not discarded or len(options) < 2:
+        return default
+    unknown = sorted(
+        PACK.difference(discarded, hand, defending),
+        key=lambda c: (c[1] == trump, SUITS.index(c[1]), RANKS.index(c[0])),
+    )
+    if not 1 <= len(unknown) <= 8 or len(hand) > 9:
+        return default
+
+    exact = _late_scores(
+        hand, unknown, trump, options, defending, defending=bool(defending)
+    )
+
+    def forecast(c):
+        rest = [x for x in hand if x != c] if defending else hand
+        table = (*defending, c) if defending else ()
+        first = None if defending else c
+        return sum(
+            _projection(rest, unknown, trump, first, model, table)
+            for model in (False, True)
+        )
+
+    def score(c):
+        threats = _threats(hand, c, trump, defending, unknown)
+        return (
+            exact.get(c, 0),
+            -threats,
+            not defending or c[1] != trump,
+            forecast(c),
+            c == default,
+            c[1] != trump,
+            -RANKS.index(c[0]),
+        )
+
+    return max(options, key=score)
