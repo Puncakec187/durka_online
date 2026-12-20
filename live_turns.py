@@ -293,6 +293,40 @@ def _valid_position(hand, centers, piles, trump):
     return True
 
 
+def _cover_plan(hand, attacks, trump):
+    """Assign distinct cards to as many visible targets as possible.
+
+    At most six targets give 64 subsets, even when the fan is large. For
+    each subset keep the cheapest assignment so far, minimizing trumps
+    first, then total rank. Earlier slots break ties in favor of covering
+    the most constrained attacks with the lowest sufficient cards.
+    """
+    cards = sorted(hand, key=lambda c: (c[1] == trump, RANKS.index(c[0]), c))
+    replies = {a: {c for c in cards if beats(c, a, trump)} for a in attacks}
+    order = sorted(attacks, key=lambda a: (len(replies[a]), -RANKS.index(a[0]), a))
+    missing = len(cards)
+    plans = {0: (0, 0, (missing,) * len(order))}
+    for i, card in enumerate(cards):
+        slots = [j for j, a in enumerate(order) if card in replies[a]]
+        if not slots:
+            continue
+        # Snapshot before adding this card so it cannot cover two attacks.
+        for mask, (used, cost, picked) in tuple(plans.items()):
+            for j in slots:
+                updated = mask | (1 << j)
+                if updated == mask:
+                    continue
+                candidate = (
+                    used + (card[1] == trump),
+                    cost + RANKS.index(card[0]),
+                    picked[:j] + (i,) + picked[j + 1 :],
+                )
+                if updated not in plans or candidate < plans[updated]:
+                    plans[updated] = candidate
+    best = min(plans, key=lambda mask: (-mask.bit_count(), plans[mask]))
+    return [(a, cards[i]) for a, i in zip(order, plans[best][2]) if i != missing]
+
+
 def _defence(state):
     """Choose one legal cover. Taking requires a complete, verified position."""
     trump = state.get("trump")
@@ -318,6 +352,20 @@ def _defence(state):
     attacks = [attack for attack, cover in pairs if cover is None]
     if not attacks or not all(targets.get(c) for c in attacks):
         return None
+    if (
+        len(attacks) > 1
+        and piles is not None
+        and not state.get("rejected_card")
+        and not state.get("restored_card")
+        and not state.get("restored_sources")
+        and not state.get("restored_table")
+        and not state.get("cover_only")
+    ):
+        plan = _cover_plan(hand, attacks, trump)
+        if plan:
+            # Only the first drag is authorized. Re-plan on a fresh board.
+            attack, card = plan[0]
+            return (*centers[card], *targets[attack])
     # Cover the most constrained attack first and save trumps where possible.
     choices = []
     for attack in attacks:
@@ -325,14 +373,27 @@ def _defence(state):
         if options:
             # A voluntary pickup must never rely on a restored card, an
             # alternative after rejection, or an incomplete defence.
-            if (
-                len(pairs) == 1
-                and state.get("stock_empty") is False
+            can_take = bool(
+                len(attacks) == 1
+                and piles is not None
                 and state.get("button")
                 and state.get("moves")
                 and not state.get("restored_card")
                 and not state.get("restored_sources")
                 and not state.get("rejected_card")
+                and not state.get("restored_table")
+                and not state.get("own_card")
+                and not state.get("discard_conflict")
+                and not state.get("suspect_cover")
+                and not state.get("corrected_attack_suit")
+                and not state.get("duplicate_hand")
+                and not state.get("isolated_defence")
+                and not state.get("edge_defence")
+            )
+            if (
+                can_take
+                and len(pairs) == 1
+                and state.get("stock_empty") is False
                 and all(c[1] == trump for c in options)
                 and strategy.keep_trump(hand, trump, attack, state.get("discarded", ()))
             ):
@@ -349,12 +410,15 @@ def _defence(state):
             card = strategy.plan(
                 hand,
                 trump,
-                state.get("stock_empty") and len(attacks) == 1,
+                state.get("stock_empty") if len(attacks) == 1 else None,
                 state.get("discarded", ()),
                 options=options,
                 defending=tuple(c for pair in pairs for c in pair if c),
                 known=state.get("opponent_known", ()) if len(attacks) == 1 else (),
+                allow_take=can_take and state.get("stock_empty") is True,
             )
+            if card is None and can_take:
+                return tuple(state["button"])
             choices.append((len(options), -RANKS.index(attack[0]), attack, card))
     if choices:
         _, _, attack, card = min(choices)

@@ -44,6 +44,83 @@ class PhoneError(Exception):
     """Safe message for the local dashboard."""
 
 
+class UnsupportedScreen(PhoneError):
+    """Local recognition cannot use this screen orientation or shape."""
+
+
+REFERENCE = (1080, 2220)
+
+
+class Portrait:
+    """Map one native screenshot to the recognition grid and gestures back."""
+
+    def __init__(self, width, height):
+        if width < 360 or not 1.7 <= height / width <= 2.45:
+            raise UnsupportedScreen(f"Неподдерживаемый экран {width} × {height}.")
+        self.size = width, height
+        self.bands = [(0, REFERENCE[1], 0, height)]
+
+    def adapt(self, image):
+        if image.size != self.size:
+            raise Temporary("Размер кадра изменился. Обновите экран.")
+        w, h = self.size
+        rw, rh = REFERENCE
+        resampling = game_view.Image.Resampling
+        if abs(h * rw / w - rh) > 15:
+            # Some game layouts keep header and footer sizes proportional
+            # to width. Change only the gap between the last row of settings
+            # and the bottom controls, and only on a verified menu.
+            top, bottom = 1100, 1500
+            y1, y2 = round(top * w / rw), h - round((rh - bottom) * w / rw)
+            bands = [(0, top, 0, y1), (top, bottom, y1, y2), (bottom, rh, y2, h)]
+            probe = game_view.Image.new("RGB", (216, 444))
+            for start, end, lower, upper in bands:
+                probe.paste(image.resize((216, (end - start) // 5), resampling.BOX,
+                                         box=(0, lower, w, upper)), (0, start // 5))
+            phase = game_view._phase(probe)
+            if phase in ("profile", "setup"):
+                result = game_view.Image.new("RGB", REFERENCE)
+                for start, end, lower, upper in bands:
+                    result.paste(image.resize((rw, end - start), resampling.BILINEAR,
+                                              box=(0, lower, w, upper)), (0, start))
+                if phase == "profile" and not game_view.profile_values(result):
+                    # The same landmarks also match a vertically stretched
+                    # header. Keep the whole-frame transform only when both
+                    # counters agree with that geometry on this very frame.
+                    linear = image.resize(REFERENCE, resampling.BILINEAR)
+                    if (game_view._phase(linear.resize((216, 444), resampling.BOX)) == "profile"
+                            and game_view.profile_values(linear)):
+                        self.bands = [(0, rh, 0, h)]
+                        return linear
+                self.bands = bands
+                return result
+        return image.resize(REFERENCE, resampling.BILINEAR)
+
+    def native(self, x, y):
+        w, h = self.size
+        if type(x) is not int or type(y) is not int or not (0 <= x < REFERENCE[0] and 0 <= y < REFERENCE[1]):
+            raise PhoneError("Касание за пределами кадра.")
+        for start, end, lower, upper in self.bands:
+            if start <= y < end:
+                return (
+                    min(w - 1, round(x * w / REFERENCE[0])),
+                    min(h - 1, lower + round((y - start) * (upper - lower) / (end - start))),
+                )
+        raise PhoneError("Касание за пределами кадра.")
+
+
+def local_frame(image, width, height):
+    layout = None
+    if (width, height) == REFERENCE:
+        pixels, game = game_view.decode(image)
+    else:
+        layout = Portrait(width, height)
+        pixels, game = game_view.decode(image, adapt=layout.adapt)
+    if pixels is None:
+        raise Temporary("Не удалось прочитать кадр.")
+    return pixels, game, layout
+
+
 class Temporary(PhoneError):
     """A read can be retried on the same device."""
 
@@ -339,17 +416,19 @@ class Controller:
             raise
         finally:
             s["last_capture"] = max(s["last_capture"], self.preview.started)
-        if local and (width, height) != (1080, 2220):
-            raise PhoneError("Проверьте размер экрана.")
+        layout = None
         if local:
-            pixels, game = game_view.decode(image)
-            if pixels is None:
-                raise Temporary("Не удалось прочитать кадр.")
+            pixels, game, layout = local_frame(image, width, height)
         else:
             pixels = f"data:image/{kind};base64," + base64.b64encode(image).decode("ascii")
             game = game_view.analyze(image)
         receipt = secrets.token_urlsafe(18)
         s["frame"] = (receipt, width, height, time.monotonic())
+        if layout is not None:
+            # The mapping belongs to this receipt, never to the device or
+            # caller. Raw browser previews always use native coordinates.
+            s["frame"] += (layout,)
+            width, height = REFERENCE
         return {
             "frame": receipt,
             "width": width,
@@ -361,6 +440,7 @@ class Controller:
     def apps(self, s):
         code = s["code"]
         s["packages"] = set()
+        s["installing"] = set()
         data = one(self.request("listInstalledApp", {"padCodes": [code]}), code)
         items = data.get("apps") or []
         if not items:
@@ -368,6 +448,8 @@ class Controller:
         apps = []
         for row in items:
             pkg = row.get("packageName")
+            if isinstance(pkg, str) and str(row.get("appState")) in ("1", "2"):
+                s["installing"].add(pkg)
             if (
                 not isinstance(pkg, str)
                 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+", pkg)
@@ -401,13 +483,29 @@ class Controller:
             params["pkgName"] = package
         else:
             method = "simulateTouch"
+            layout = frame[4] if len(frame) == 5 else None
+            positions = touch(action, p, *(REFERENCE if layout else frame[1:3]))
+            if layout and action not in KEYS:
+                for event in positions:
+                    event["x"], event["y"] = layout.native(event["x"], event["y"])
             params.update(
                 width=frame[1],
                 height=frame[2],
                 pointCount=1,
-                positions=touch(action, p, frame[1], frame[2]),
+                positions=positions,
             )
         s.pop("frame")
+        return self._dispatch(s, method, params)
+
+    def open_play_page(self, s):
+        """Only for the internal onboarding worker, never a browser action."""
+        if "task" in s or time.monotonic() - self.last_action < 2.1:
+            raise BeforeDispatch("Дождитесь предыдущей команды.")
+        s.pop("frame", None)
+        return self._dispatch(s, "durakPlayPage", {"padCodes": [s["code"]]})
+
+    def _dispatch(self, s, method, params):
+        code = s["code"]
         self.last_action = time.monotonic()
         result = self.request(method, params)
         if result is None or result == [] or result == {}:
@@ -421,6 +519,7 @@ class Controller:
             task = str(item.get("taskId") or "")
             if (
                 item.get("padCode") != code
+                or (method == "durakPlayPage" and str(item.get("vmStatus", 1)) == "0")
                 or not task.isdecimal()
                 or int(task) <= 0
                 or str(item.get("taskStatus")) == "-1"

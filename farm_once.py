@@ -240,13 +240,15 @@ class SingleGame:
             # The action may have reached the server even when our request timed out.
             self.wait_task()
             v = self.link.read(capture)
-        require(
-            not v["pending"] and (v["width"], v["height"]) == (1080, 2220),
-            "Неподходящий экран или команда в работе",
-        )
-        im = Image.open(io.BytesIO(base64.b64decode(v["image"].split(",")[1]))).convert(
-            "RGB"
-        )
+        require(not v["pending"], "Команда в работе")
+        raw = base64.b64decode(v["image"].split(",")[1])
+        if (v["width"], v["height"]) == vsphone.REFERENCE:
+            im = Image.open(io.BytesIO(raw)).convert("RGB")
+        else:
+            try:
+                im, v["game"], v["layout"] = vsphone.local_frame(raw, v["width"], v["height"])
+            except vsphone.PhoneError as exc:
+                raise Stop(str(exc)) from None
         self.nframes += 1
         self.frame_time = time.monotonic()
         return v, im
@@ -314,6 +316,10 @@ class SingleGame:
             args = {"x": pt[0], "y": pt[1], "action": "tap"}
             if len(pt) == 4:
                 args.update(action="swipe", endX=pt[2], endY=pt[3])
+            if v.get("layout"):
+                args["x"], args["y"] = v["layout"].native(*pt[:2])
+                if len(pt) == 4:
+                    args["endX"], args["endY"] = v["layout"].native(*pt[2:])
         print("VSPhone", label, pt, flush=True)
         self.last = time.monotonic()
 

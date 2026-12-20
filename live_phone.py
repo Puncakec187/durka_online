@@ -9,6 +9,7 @@ from PIL import ImageChops, ImageStat
 
 import live_turns as vision
 import phone_link
+import phone_setup
 import services
 import stall_diagnostics
 import strategy
@@ -410,7 +411,12 @@ class Port:
         if active and (
             not online
             or stale
-            or (self.phase == "playing" and not self.link.confirm(f["game"]))
+            or (
+                self.phase == "playing"
+                and not self.link.confirm(
+                    f["game"], receipt=f.get("frame"), point=point
+                )
+            )
         ):
             if self.phase == "playing":
                 # Not dispatched. Recompute from scratch when the next frame arrives.
@@ -500,10 +506,11 @@ class Port:
                 if not self.link.dispatch(lambda: self.control.action(self.s, data)):
                     if self.phase == "playing" and self.link.previous is None:
                         self.last_move = None
+                    elif self.phase == "playing" and "task" not in self.s:
+                        self.link.missing_receipt(f["game"], point, f.get("frame"))
                     if self.phase == "playing":
-                        # Reopen the preview and request fresh inventory. The
-                        # link retains the unknown command until the position
-                        # changes. Do not clear the last move on mere timeout.
+                        # Reopen the preview without clearing the last move.
+                        # Any further action must be confirmed on fresh frames.
                         self._recover_connection()
                     if self.phase == "return_balance" and point == PROFILE_TAB:
                         self._retry_profile_later()
@@ -1645,7 +1652,7 @@ class Port:
             if phase == "table" and g["action"] != "ready" and self.phase == "playing":
                 if g.get("hand") and not g.get("uncertain", True):
                     self.saw_hand = True
-                if kind == "farm" and not self.link.can_play(g):
+                if kind == "farm" and not self.link.can_play(g, receipt=f.get("frame")):
                     if self._diagnostics:
                         self._blocked(g, p, im, "connection_check")
                     return
@@ -1799,6 +1806,8 @@ def inspect_phone(db, pid):
         stamp, msg = db.views.get(pid, (0, ""))
         return msg if now() - stamp < 6 else "Телефон занят. Повторите проверку позже."
     try:
+        if db.phone(pid).get("job") == "onboard":
+            return "Идёт настройка Google Play. Откройте карточку телефона."
         port.read()
         return db.views[pid][1]
     finally:
@@ -1836,6 +1845,14 @@ def _poll_phone(db, stop, pid, code, port):
             p = db.phone(pid)
             if not p:
                 break
+            if p["job"] == "onboard":
+                with port.lock:
+                    phone_setup.tick(port)
+                stop.wait(2.4)
+                continue
+            if not p["enabled"] and not p["job"] and p["status"] == phone_setup.CANCELLED:
+                stop.wait(3)
+                continue
             cfg = db.config()
             in_game = p["job"] == "farm" and bool(p["started"])
             running = (
@@ -1854,6 +1871,8 @@ def _poll_phone(db, stop, pid, code, port):
             ):
                 try:
                     with port.lock:
+                        if db.phone(pid).get("job") == "onboard":
+                            continue
                         if running:
                             port.tick()
                         else:

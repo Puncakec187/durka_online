@@ -1,4 +1,4 @@
-"""Short-lived recovery for a running game. Only observations can be retried."""
+"""Recover a running game from fresh observations, without replaying commands."""
 
 import json
 import time
@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 import services
 import turn_history
 import vsphone
+from cards import beats
 
 RECONNECT_SECONDS = 35
 NETWORK = (
@@ -196,6 +197,121 @@ def _full_turn(game):
     )
 
 
+def _direct_turn(game):
+    """Exact visible state, permitting unknown slots only for direct defence."""
+    if (
+        game.get("phase") != "table"
+        or game.get("trump") not in ("S", "H", "D", "C")
+        or not isinstance(game.get("stock_empty"), bool)
+        or not game.get("hand")
+        or game.get("piles") is None
+        or any(
+            game.get(k)
+            for k in (
+                "replan",
+                "restored_card",
+                "restored_sources",
+                "own_card",
+                "restored_table",
+                "isolated_defence",
+                "duplicate_hand",
+                "duplicate_defence",
+                "edge_defence",
+            )
+        )
+    ):
+        return None
+    if not game.get("uncertain", True):
+        return _full_turn(game)
+    if (
+        game.get("action") != "take"
+        or not game.get("cover_only")
+        or game.get("issue") not in ("hand", "spacing")
+        or not _readable(game)
+    ):
+        return None
+    # Keep every gap in its original slot. An inferred card cannot justify
+    # a new gesture and a newly visible corner does not prove a lost swipe.
+    known = [c for c in game["hand"] if "?" not in c]
+    if not turn_history._clean(
+        {"hand": known, "piles": game["piles"], "uncertain": False}
+    ):
+        return None
+    return (
+        "take",
+        tuple(game["hand"]),
+        tuple(map(tuple, game["piles"])),
+        game["trump"],
+        game["stock_empty"],
+    )
+
+
+class UnconfirmedDrag:
+    """A missing response with no task ID. Never retain the touch coordinates."""
+
+    def __init__(self, game, point, receipt):
+        self.turn = _direct_turn(game)
+        self.card = turn_history._card_at(game.get("centers", {}), tuple(point[:2]))
+        self.target = None
+        if game.get("action") == "take":
+            self.target = turn_history._card_at(
+                game.get("targets", {}), tuple(point[2:])
+            )
+        self.original = receipt
+        self.since = time.monotonic()
+        self.reads = set()
+
+    def matches(self, game):
+        if not self.turn or _direct_turn(game) != self.turn:
+            return False
+        if (
+            not self.card
+            or self.card not in game["hand"]
+            or not game.get("centers", {}).get(self.card)
+        ):
+            return False
+        if game["action"] != "take":
+            return True
+        return bool(
+            self.target
+            and (self.target, None) in self.turn[2]
+            and game.get("targets", {}).get(self.target)
+            and self.card in game.get("cover_cards", game["hand"])
+            and beats(self.card, self.target, game["trump"])
+        )
+
+    def observe(self, game, receipt):
+        if not receipt or receipt == self.original or not self.matches(game):
+            self.reads.clear()
+            return False
+        if receipt in self.reads:
+            return False
+        self.reads.add(receipt)
+        return (
+            len(self.reads) >= 2
+            and time.monotonic() - self.since >= turn_history.SETTLE_SECONDS
+        )
+
+    def verified(self, game, receipt, point):
+        # The controller made a new decision and confirmed it on another
+        # capture. Require its source and target identities to agree too.
+        return bool(
+            receipt
+            and receipt != self.original
+            and receipt not in self.reads
+            and len(self.reads) >= 2
+            and self.matches(game)
+            and point
+            and len(point) == 4
+            and turn_history._card_at(game["centers"], tuple(point[:2])) == self.card
+            and (
+                not self.target
+                or turn_history._card_at(game["targets"], tuple(point[2:]))
+                == self.target
+            )
+        )
+
+
 class Link:
     def __init__(self, check, report, trace=None):
         self.check = check  # Verify ownership and return current online status.
@@ -208,10 +324,13 @@ class Link:
         self.interrupted = False
         self.trump = None
         self.candidate = None
+        self.unconfirmed = None
 
     def lost(self, *, quiet=False, reason=None):
         self.epoch += 1
         self.candidate = None
+        if self.unconfirmed:
+            self.unconfirmed.reads.clear()
         if not self.interrupted and not quiet:
             if self.trace and reason:
                 self.trace(reason)
@@ -299,11 +418,23 @@ class Link:
         raise RetryLater("Нет подтверждения VSPhone · проверьте стол")
 
     def remember(self, game):
+        self.unconfirmed = None
         self.previous = position(game)
         self.sent_turn = None if game.get("replan") else _full_turn(game)
         self.completed_at = None
         if game.get("trump") in ("S", "H", "D", "C"):
             self.trump = game["trump"]
+
+    def missing_receipt(self, game, point, receipt):
+        if not receipt or len(point) != 4 or self.previous != position(game):
+            return
+        drag = UnconfirmedDrag(game, point, receipt)
+        if drag.matches(game):
+            self.unconfirmed = drag
+            if self.trace:
+                self.trace(
+                    f"Нет номера команды · сверяю карту {drag.card} · цель {drag.target or 'стол'}"
+                )
 
     def completed(self):
         # Only a final provider status clears the risk of a late gesture.
@@ -318,7 +449,7 @@ class Link:
             and self.sent_turn == _full_turn(game)
         )
 
-    def confirm(self, game):
+    def confirm(self, game, *, receipt=None, point=None):
         if not self.interrupted:
             return True
         if (
@@ -328,18 +459,29 @@ class Link:
         ):
             return False
         if self.previous == position(game):
-            if not self._settled(game):
+            if self.unconfirmed:
+                if not self.unconfirmed.verified(game, receipt, point):
+                    return False
+                if self.trace:
+                    self.trace(
+                        "Ход не отразился на столе · проверено по трём кадрам · новое решение"
+                    )
+            elif not self._settled(game):
                 return False
             # One new decision only, always using the current capture.
             game["replan"] = 1
+        self.unconfirmed = None
         self.interrupted = False
         self.report("VSPhone снова на связи · продолжаю партию")
         return True
 
-    def can_play(self, game):
+    def can_play(self, game, *, receipt=None):
         """After a break, a repeated board may still have a command in flight."""
         if not self.interrupted:
             return True
+        self.candidate = None
+        if self.unconfirmed and not self.unconfirmed.matches(game):
+            self.unconfirmed.reads.clear()
         if (
             game.get("phase") != "table"
             or not _readable(game)
@@ -351,7 +493,10 @@ class Link:
         if self.trump and self.trump != game["trump"]:
             raise Disconnected("После обрыва изменился козырь · проверьте стол")
         if self.previous == position(game):
-            if not self._settled(game):
+            if self.unconfirmed:
+                if not self.unconfirmed.observe(game, receipt):
+                    return False
+            elif not self._settled(game):
                 return False
             game["settled_turn"] = True
         # A second, independently captured board must agree. Any further

@@ -15,6 +15,7 @@ import tg_panel
 import vsphone
 
 KEYS = {}
+DURAK_PACKAGE = "com.rstgames.durak"
 
 
 class ExternalError(Exception):
@@ -99,7 +100,23 @@ def signed(secret, key, path, body, ts):
 
 
 def vs_request(path, params=None):
-    if path not in ("getCloudGoodList", "userPadList", *vsphone.OPERATIONS):
+    if path == "durakPlayPage":
+        # A single fixed Android intent, never a caller-provided command or URL.
+        pads = params.get("padCodes") if isinstance(params, dict) else None
+        if (
+            not isinstance(pads, list) or len(pads) != 1
+            or not isinstance(pads[0], str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{5,100}", pads[0])
+            or set(params) != {"padCodes"}
+        ):
+            raise ExternalError("Выберите один телефон VSPhone")
+        path = "asyncCmd"
+        params = {
+            "padCodes": [pads[0]],
+            "scriptContent": "am start -a android.intent.action.VIEW "
+            f"-d market://details?id={DURAK_PACKAGE} -p com.android.vending",
+        }
+    elif path not in ("getCloudGoodList", "userPadList", *vsphone.OPERATIONS):
         raise ExternalError("Метод VSPhone недоступен")
     if path in vsphone.OPERATIONS and not isinstance(params, dict):
         raise ExternalError("Не заданы параметры устройства")

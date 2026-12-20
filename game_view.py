@@ -152,26 +152,36 @@ def _counter(im, y):
     return int("".join(digits))
 
 
+def profile_values(image):
+    """Require both complete counters from the same normalized profile."""
+    coins = _counter(image, 191)
+    credits = _counter(image, 341)
+    if coins is not None and credits is not None:
+        return {"phase": "profile", "credits": credits, "coins": coins}
+    return None
+
+
 def analyze(data):
     """Return the public fields of one screen, never a previous result."""
     return decode(data)[1]
 
 
-def decode(data):
+def decode(data, *, adapt=None):
     """Keep the one RGB decode available for local OCR and confirmation checks."""
     if Image is None:
         return None, {"phase": "unavailable"}
     try:
         with Image.open(io.BytesIO(data), formats=("JPEG", "PNG")) as source:
-            if source.size != (1080, 2220):
+            if adapt is None and source.size != (1080, 2220):
                 return None, {"phase": "unknown"}
             image = source.convert("RGB")
+        if adapt is not None:
+            image = adapt(image)
+        if image.size != (1080, 2220):
+            return None, {"phase": "unknown"}
         phase = _phase(image.resize((216, 444), Image.Resampling.BOX))
         if phase == "profile":
-            coins = _counter(image, 191)
-            credits = _counter(image, 341)
-            if coins is not None and credits is not None:
-                return image, {"phase": phase, "credits": credits, "coins": coins}
+            return image, profile_values(image) or {"phase": phase}
         if phase == "unknown":
             result = table_view.read_table(image)
             if result:

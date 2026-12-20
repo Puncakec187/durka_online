@@ -3,6 +3,8 @@
 from functools import cache
 from itertools import pairwise
 
+import draw_phase
+import endgame
 from cards import RANKS, SUITS, beats, visible_moves
 from turn_history import OwnPlays
 
@@ -206,14 +208,18 @@ class TableMemory:
 
     def __init__(self):
         self.trump = None
+        self.out = set()
+        self.known = set()
+        self.epoch = None
+        self._misses = 0
+        self._reset_bout()
+
+    def _reset_bout(self):
         self.role = None
         self.pairs = set()
-        self.out = set()
         self.pickup = set()
-        self.known = set()
         self.hand = HandMemory()
         self.own = OwnPlays()
-        self.epoch = None
         self.last_attack = None
 
     def played(self, state, point, *, rejected=False):
@@ -270,9 +276,28 @@ class TableMemory:
             state.update(trump=self.trump, stock_empty=True)
 
     def observe(self, state, *, epoch=0):
+        # A short animation can obscure every landmark. Retain only public
+        # history, never a pending gesture or a hand that could authorize one.
+        if (
+            state.get("phase") == "unknown"
+            and state.get("action") != "ready"
+            and self.epoch == epoch
+            and self._misses < 2
+        ):
+            self._misses += 1
+            self._reset_bout()
+            return
         if state.get("phase") != "table" or state.get("action") == "ready":
             self.__init__()
             return
+        if self.epoch != epoch:
+            if self._misses:
+                # Lost both the screen and the connection across this gap.
+                self.__init__()
+            else:
+                self._reset_bout()
+                self.known.clear()
+            self.epoch = epoch
         trump = state.get("trump")
         if trump not in tuple(SUITS):
             if state.get("piles") == [] or state.get("action") == "lead":
@@ -283,11 +308,8 @@ class TableMemory:
         if self.trump != trump:
             self.__init__()
             self.trump = trump
-        if self.epoch != epoch:
-            self.hand = HandMemory()
-            self.own = OwnPlays()
             self.epoch = epoch
-            self.last_attack = None
+        self._misses = 0
         self.own.observe(state, discarded=self.out)
         if state.get("rejected_card"):
             # The swipe never removed the card. Cancel the expected change.
@@ -348,10 +370,14 @@ class TableMemory:
             self.pickup.clear()
         if action in ("pass", "lead"):
             self.pairs.clear()
-        elif piles and self.role:
-            self.pairs = {
+        elif piles and self.role and not self.pickup:
+            covered = {
                 card for a, b in piles if b and beats(b, a, trump) for card in (a, b)
             }
+            # A new attack can appear before the Take button. During Wait
+            # only extend the same bout. The next role confirms the discard.
+            if action != "wait" or self.pairs <= covered:
+                self.pairs = covered
         # A pickup hidden by dropped frames can explain an apparent replay.
         # A confirmed own card discarded on a role change, however, cannot
         # be the only reason to throw a matching rank on a later attack.
@@ -374,14 +400,17 @@ def opening(hand, trump, empty, discarded=(), known=()):
     def score(card):
         rank = RANKS.index(card[0])
         extra = ranks.count(card[0]) - 1
-        cost = rank - extra * (8 if late else 7)
+        cost = rank - extra * (8 if late else 6)
         if not late and card[1] != trump:
             # Prefer a suit with fewer cheap answers. Cards the defender
             # demonstrably picked up weigh more than merely unseen cards.
             replies = [
                 r + card[1] for r in RANKS[rank + 1 :] if r + card[1] not in unavailable
             ]
-            cost += (len(replies) + 2 * sum(c in known for c in replies)) / 5
+            # Prefer short suits and replies that unlock another throw.
+            cost += 0.5 * (sum(c[1] == card[1] for c in pool) + len(replies))
+            cost += sum(c in known for c in replies)
+            cost -= 0.4 * sum(ranks.count(c[0]) for c in replies)
         if (
             late
             and card[1] != trump
@@ -411,8 +440,8 @@ def throw_in(options, hand, trump, empty, taking, *, piles=(), discarded=()):
             free = min(6 - len(piles), len(them) - sum(b is None for a, b in piles))
             if free <= 0:
                 return None
-            scores = _late_scores(
-                hand, them, trump, [*options, None], table, free, taking
+            scores = endgame.scores(
+                hand, them, trump, [*options, None], table, slots=free, taking=taking
             )
             if not scores and not (taking and card[1] == trump and len(hand) > 1):
                 scores = (
@@ -690,7 +719,17 @@ def keep_trump(hand, trump, attack, discarded):
     )
 
 
-def plan(hand, trump, empty, discarded, *, defending=(), options=None, known=()):
+def plan(
+    hand,
+    trump,
+    empty,
+    discarded,
+    *,
+    defending=(),
+    options=None,
+    known=(),
+    allow_take=False,
+):
     """Rank legal actions using public information and the cost of the next reply."""
     if options is None:
         options = hand
@@ -714,7 +753,22 @@ def plan(hand, trump, empty, discarded, *, defending=(), options=None, known=())
                 10 * RANKS.index(c[0]) - 21 * (ranks.count(c[0]) + (c[0] in on_table)),
             ),
         )
-    if not empty or not discarded or len(options) < 2:
+    if empty is False and len(discarded) >= 18 and len(hand) <= 9 and len(options) > 1:
+        # With a few cards left to draw, account for who gets the bottom
+        # trump. Never substitute a simulated card for a legal move.
+        values = draw_phase.advance(
+            tuple(hand),
+            trump,
+            tuple(discarded),
+            tuple(known),
+            tuple(defending),
+            tuple(options),
+        )
+        if values:
+            return max(zip(options, values), key=lambda cv: cv[1] + (cv[0] == default))[
+                0
+            ]
+    if not empty or not discarded or (len(options) < 2 and not allow_take):
         return default
     unknown = sorted(
         PACK.difference(discarded, hand, defending),
@@ -723,15 +777,29 @@ def plan(hand, trump, empty, discarded, *, defending=(), options=None, known=())
     if not 1 <= len(unknown) <= 12 or len(hand) > 12:
         return default
 
-    exact = _late_scores(
-        hand, unknown, trump, options, defending, defending=bool(defending)
+    choices = [*options, None] if defending and allow_take else options
+    results = endgame.scores(
+        hand, unknown, trump, choices, defending, defending=bool(defending)
     )
-    estimate = (
-        {}
-        if exact and max(exact.values()) > 0
-        else _continuations(
-            hand, unknown, trump, options, defending, defending=bool(defending)
+    if results:
+        # A tie never justifies a voluntary pickup.
+        best = max(results.values())
+        winners = [c for c in options if results[c] == best]
+        if not winners:
+            return None
+        if not defending:
+            return opening(winners, trump, True, discarded, known)
+        return min(
+            winners,
+            key=lambda c: (
+                _threats(hand, c, trump, defending, unknown),
+                c[1] == trump,
+                RANKS.index(c[0]),
+            ),
         )
+
+    estimate = _continuations(
+        hand, unknown, trump, options, defending, defending=bool(defending)
     )
 
     def forecast(c):
@@ -746,7 +814,6 @@ def plan(hand, trump, empty, discarded, *, defending=(), options=None, known=())
     def score(c):
         threats = _threats(hand, c, trump, defending, unknown)
         return (
-            exact.get(c, 0),
             -threats,
             not defending or c[1] != trump,
             estimate.get(c, 0),

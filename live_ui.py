@@ -6,6 +6,7 @@ import secrets
 import time
 from html import escape
 
+import phone_setup
 import services
 from live import now
 from live_art import amount, dashboard
@@ -23,6 +24,12 @@ COMMANDS = {
     "settings": "Настройки",
     "pause": "Остановить автоматизацию",
     "help": "Помощь",
+}
+SYNC_PAGES = {
+    "sync": "menu",
+    "sync.farm": "farm",
+    "newphones": "newphones",
+    "sync.newphones": "newphones",
 }
 STAGES = {
     "new": "оплачен",
@@ -67,6 +74,9 @@ class Panel:
         self.last_sync = 0
         self.rich_enabled = True
         self.refresh_panel = None
+        self.setup_panel = None
+        self.setup_retries = 0
+        self.watch_pid = None
 
     def button(self, text, dest, style=None):
         data = "tf4:" + self.session + ":" + dest
@@ -94,8 +104,9 @@ class Panel:
             self.db.halt = True
             for k in ("farm", "delivery", "chat"):
                 self.db.set(k, False)
+            phone_setup.pause_all(self.db)
             self.db.sql(
-                "UPDATE phones SET guard=1,status='Ручная остановка' WHERE job!=''"
+                "UPDATE phones SET guard=1,status='Ручная остановка' WHERE job NOT IN ('','onboard')"
             )
             for item in self.db.sql(
                 "SELECT oid FROM orders WHERE state='paid' AND (stage IN ('assigned','play') OR pending=1)"
@@ -136,6 +147,8 @@ class Panel:
                         state = phone["status"] or "нужна сверка"
                     elif not phone["online"]:
                         state = "нет связи"
+                    elif phone["job"] == "onboard":
+                        state = "настройка Google Play"
                     elif not phone["enabled"]:
                         state = "не выбран для игры"
                     elif (cfg["farm"] or phone["job"]) and phone["status"]:
@@ -172,7 +185,12 @@ class Panel:
                     [b("⚙️ Настройки", "settings"), b("❓ Помощь", "help")],
                     [b("↻ Обновить", "sync")],
                 ]
-                if cfg["farm"] or cfg["delivery"] or cfg["chat"]:
+                if (
+                    cfg["farm"]
+                    or cfg["delivery"]
+                    or cfg["chat"]
+                    or any(q["job"] == "onboard" for q in d["phones"])
+                ):
                     keys.append([b("⏹ Остановить всё", "pause", "danger")])
                 return body, keys, rich
             keys = pairs(
@@ -206,39 +224,70 @@ class Panel:
                 ]
             )
             return body, keys, rich
-        elif k in ("phones", "players", "control"):
-            devices = db.summary()["phones"]
+        elif k in ("phones", "players", "control", "newphones"):
+            adding = k == "newphones"
+            devices = phone_setup.candidates(db) if adding else db.summary()["phones"]
+            page_route = "newphones" if adding else "phones"
             last = max(0, (len(devices) - 1) // 10)
             page = min(last, max(0, int(p[1]))) if len(p) > 1 else 0
             visible = devices[page * 10 : page * 10 + 10]
-            lines = [
-                "<b>📱 Телефоны VSPhone</b>",
-                "Выберите устройство для автоматизации.",
-            ]
-            for q in visible:
-                lines.append(
-                    ("🟢 " if q["online"] else "⚪ ")
-                    + name_of(q)
-                    + " · "
-                    + escape(q["suffix"] or "")
-                    + "   "
-                    + amount(q["balance"])
-                    + " кр.   "
-                    + ("⚠️" if q["guard"] else "✓" if q["enabled"] else "пауза")
-                )
-            if not devices:
-                lines.append("Нет устройств или ещё идёт проверка.")
-            keys = pairs([b(name_of(q), "phone." + str(q["id"])) for q in visible])
+            if adding:
+                back = "phones"
+                lines = [
+                    "<b>➕ Новый телефон · Google Play</b>",
+                    "Выберите свободный телефон в сети. Доступны только уже арендованные устройства.",
+                ]
+                if db.info["vs_error"]:
+                    lines.append("⚠️ " + escape(db.info["vs_error"]))
+                elif not devices:
+                    lines.append(
+                        "Новых телефонов пока нет. Если телефон загружается, обновите список через минуту."
+                    )
+                keys = [
+                    [b(f"{name_of(q)} · {q['suffix']}", f"onboard.{q['id']}")]
+                    for q in visible
+                ]
+            else:
+                lines = [
+                    "<b>📱 Телефоны VSPhone</b>",
+                    "Выберите устройство для автоматизации.",
+                ]
+                for q in visible:
+                    status = "⚠️" if q["guard"] else "✓" if q["enabled"] else "пауза"
+                    if q["job"] == "onboard":
+                        status = "настройка Google Play"
+                    lines.append(
+                        ("🟢 " if q["online"] else "⚪ ")
+                        + name_of(q)
+                        + " · "
+                        + escape(q["suffix"] or "")
+                        + "   "
+                        + amount(q["balance"])
+                        + " кр.   "
+                        + status
+                    )
+                if not devices:
+                    lines.append("Нет устройств или ещё идёт проверка.")
+                keys = pairs([b(name_of(q), "phone." + str(q["id"])) for q in visible])
             if last:
                 nav = []
                 if page:
-                    nav.append(b("‹ Предыдущие", f"phones.{page - 1}"))
+                    nav.append(b("‹ Предыдущие", f"{page_route}.{page - 1}"))
                 if page < last:
-                    nav.append(b("Следующие ›", f"phones.{page + 1}"))
+                    nav.append(b("Следующие ›", f"{page_route}.{page + 1}"))
                 keys.append(nav)
-            keys.append([b("↻ Синхронизация", "sync")])
+            if adding:
+                keys.append([b("↻ Обновить список VSPhone", "sync.newphones")])
+            else:
+                keys.append([b("➕ Настроить новый телефон", "newphones", "primary")])
+                keys.append([b("↻ Синхронизация", "sync")])
         elif k == "phone":
-            q = db.phone(int(p[1]))
+            with db.lock:
+                q = db.phone(int(p[1]))
+                if q and q["job"] == "onboard":
+                    progress = phone_setup.view(db, q["id"])
+                    if progress:
+                        return self.setup_view(q, progress, notice)
             if not q:
                 return self.render("phones")
             back = "phones"
@@ -530,7 +579,7 @@ class Panel:
         elif k == "help":
             lines = [
                 "<b>Трефа · Помощь</b>",
-                "📱 В «Телефонах» выберите устройство, откройте профиль в игре и задайте ник.",
+                "📱 В «Телефонах» нажмите «Настроить новый телефон». Вводите пароль и коды Google только на самом телефоне в VSPhone. После проверки профиля укажите ник для выдачи.",
                 "🎲 Для фарма телефон сам создаёт открытый стол. Задайте диапазон и резерв. Для точной ставки укажите одно число в обоих полях.",
                 "📦 Лоты сохранены на ПК. Текущая версия их не публикует.",
                 "🧾 В настройках выберите способ выдачи. Заказы с неясным результатом требуют сверки.",
@@ -543,10 +592,38 @@ class Panel:
         keys.append([b("◀ Назад", back)])
         return "\n".join(lines), keys, rich
 
+    def setup_view(self, phone, progress, notice):
+        token, text, waiting = progress
+        pid = phone["id"]
+        lines = [
+            f"<b>📱 {name_of(phone)} · {escape(phone['suffix'])}</b>",
+            "<b>Настройка через Google Play</b>\n",
+            escape(text),
+        ]
+        keys = []
+        if waiting:
+            lines.append("\nПароль и коды вводите только в VSPhone.")
+            keys.append(
+                [self.button("▶ Продолжить", f"resume.{pid}.{token}", "success")]
+            )
+        if notice:
+            lines.append("\n" + escape(notice))
+        keys.extend(
+            [
+                [self.button("↻ Обновить", f"phone.{pid}")],
+                [self.button("Отменить настройку", f"cancel.{pid}.{token}", "danger")],
+                [self.button("◀ Назад", "phones")],
+            ]
+        )
+        self.watch_pid = pid
+        return "\n".join(lines), keys, None
+
     def read(self, pid):
         p = self.db.phone(pid)
         if not p:
             return self.render("phones")
+        if p["job"] == "onboard":
+            return self.render(f"phone.{pid}")
         import live_phone
 
         try:
@@ -573,6 +650,10 @@ class Panel:
             dest, when = self.actions.pop(p[1], ("", 0))
             if when < now():
                 return self.render("menu", "Подтверждение устарело.")
+            if dest.startswith("onboard."):
+                _, pid, expected_key = dest.split(".", 2)
+                reason = phone_setup.start(db, int(pid), expected_key)
+                return self.render("newphones" if reason else f"phone.{pid}", reason)
             if dest.startswith("remove."):
                 _, pid, expected_key = dest.split(".", 2)
                 reason = db.remove_phone(int(pid), expected_key)
@@ -604,11 +685,29 @@ class Panel:
         if k == "pause":
             self.off()
             return self.render("menu", "Остановлено. Проверьте уже начатые партии.")
-        if k == "sync":
+        if route in SYNC_PAGES:
             if now() - self.last_sync > 12:
                 db.refresh.set()
                 self.last_sync = now()
-            return self.render("farm" if route == "sync.farm" else "menu")
+            return self.render(SYNC_PAGES[route])
+        if k == "onboard":
+            pid = int(p[1])
+            q = next((q for q in phone_setup.candidates(db) if q["id"] == pid), None)
+            if not q:
+                return self.render("newphones", "Телефон уже недоступен для настройки.")
+            return self.confirm(
+                f"<b>Настроить {name_of(q)} · {escape(q['suffix'])}?</b>\n\n"
+                "Трефа проверит Google Play, установит «Дурак Онлайн», откроет игру и проверит профиль. "
+                "Если Google запросит вход или подтверждение, завершите его в VSPhone. "
+                "Пароль и коды в Telegram не отправляйте.\n\n"
+                "Аренда не изменится. Фарм и выдача на этом телефоне останутся выключены.",
+                f"onboard.{pid}.{q['key']}",
+                "newphones",
+            )
+        if k in ("resume", "cancel"):
+            _, pid, token = p
+            action = phone_setup.resume if k == "resume" else phone_setup.cancel
+            return self.render(f"phone.{pid}", action(db, int(pid), token))
         if k == "switch":
             key = p[1]
             if key == "auto_block":
@@ -695,6 +794,8 @@ class Panel:
             db.sql("DELETE FROM blocks WHERE id=?", (int(p[1]),))
             return self.render("blocks")
         if k == "edit":
+            if p[1] == "nick" and db.phone(int(p[2])).get("job") == "onboard":
+                return self.render(f"phone.{p[2]}")
             text = {
                 "rate": "Цена за миллион в целых рублях",
                 "reserve": "Остаток в кредитах. 0 отключает ограничение",
@@ -788,13 +889,38 @@ class Panel:
         except services.UnchangedMessage:
             return
 
+    def show(self, view, old=None):
+        sent = self.deliver(view, old)
+        self.setup_retries = 0
+        self.setup_panel = None
+        if self.watch_pid is not None:
+            message_id = (old or sent or {}).get("message_id")
+            if message_id:
+                self.setup_panel = (message_id, self.watch_pid, view)
+            self.watch_pid = None
+
     def finish_refresh(self):
+        if self.setup_panel:
+            message_id, pid, previous = self.setup_panel
+            self.watch_pid = None
+            view = self.render(f"phone.{pid}")
+            if view != previous:
+                try:
+                    self.show(view, {"message_id": message_id})
+                except services.ExternalError:
+                    self.setup_retries += 1
+                    if self.setup_retries >= 3:
+                        self.setup_panel = None
+                    self.watch_pid = None
+            return
         if not self.refresh_panel:
             return
         message_id, route, start = self.refresh_panel
+        fields = (("vs", "vs_error"), ("sales", "fp_error"))
         if now() - start < 15 and any(
             self.db.info[field] < start and not self.db.info[error]
-            for field, error in (("vs", "vs_error"), ("sales", "fp_error"))
+            for field, error in fields
+            if route != "newphones" or field == "vs"
         ):
             return
         self.refresh_panel = None
@@ -815,6 +941,20 @@ class Panel:
             prefix = "tf4:" + self.session + ":"
             route = query.get("data", "")
             good = route.startswith(prefix) and len(route.encode()) <= 64
+            # An old setup message may refresh its own card after a restart.
+            # Never execute its old resume/cancel token.
+            if not good and not msg.get("photo"):
+                old_setup = re.fullmatch(
+                    r"tf4:[0-9a-f]{8}:(?:resume|cancel)\.([1-9][0-9]{0,17})\.[0-9a-f]{12}",
+                    route,
+                )
+                old_card = re.fullmatch(
+                    r"tf4:[0-9a-f]{8}:phone\.([1-9][0-9]{0,17})", route
+                )
+                previous = old_setup or old_card
+                if previous and self.db.phone(int(previous[1])):
+                    route = prefix + "phone." + previous[1]
+                    good = True
             # A previous dashboard may reopen a read-only page after a restart.
             # Never carry a switch, a confirmation or a device command across sessions.
             if not good and msg.get("rich_message"):
@@ -849,6 +989,7 @@ class Panel:
                 # Never replay an action, especially a switch, from an old photo.
                 self.actions.clear()
                 self.input = self.refresh_panel = None
+                self.setup_panel = self.watch_pid = None
                 self.deliver(self.render("menu"))
                 try:
                     services.tg_call(
@@ -865,6 +1006,7 @@ class Panel:
             if not good:
                 return
             self.input = self.refresh_panel = None
+            self.setup_panel = self.watch_pid = None
             dest = route[len(prefix) :]
             start = now()
             previous_sync = self.last_sync
@@ -874,11 +1016,11 @@ class Panel:
                 view = self.render(
                     "menu", "Проверьте параметры и состояние автоматизации."
                 )
-            self.deliver(view, msg)
-            if dest in ("sync", "sync.farm") and previous_sync != self.last_sync:
+            self.show(view, msg)
+            if dest in SYNC_PAGES and previous_sync != self.last_sync:
                 self.refresh_panel = (
                     msg["message_id"],
-                    "farm" if dest == "sync.farm" else "menu",
+                    SYNC_PAGES[dest],
                     start,
                 )
             return
@@ -888,6 +1030,7 @@ class Panel:
         if not text:
             return
         self.refresh_panel = None
+        self.setup_panel = self.watch_pid = None
         self.actions.clear()
         try:
             if self.input and not text.startswith("/"):
@@ -903,7 +1046,7 @@ class Panel:
             view = self.render(
                 "menu", "Не удалось применить значение. Выберите настройку ещё раз."
             )
-        self.deliver(view)
+        self.show(view)
         if not self.installed:
             services.tg_call(
                 "setMyCommands",

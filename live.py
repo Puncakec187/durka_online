@@ -138,13 +138,19 @@ class Live:
         self.market_refresh = threading.Event()
         self.next_play = 0.0
         self.ports = {}
+        self.setups = {}
         self.active = set()
         self.current = set()
         self.notifications = []
         # A previous process may have been interrupted between sending and observing a result.
         self.sql(
-            "UPDATE phones SET online=0,phase='',guard=CASE WHEN job!='' THEN 1 ELSE guard END"
+            "UPDATE phones SET online=0,phase='',guard=CASE WHEN job NOT IN ('','onboard') THEN 1 ELSE guard END"
         )
+        # Retain the reservation during a Google prompt. Only the owner can
+        # resume it after restart, never replay a pending installation.
+        import phone_setup
+
+        phone_setup.pause_all(self)
         self.sql(
             "UPDATE phones SET status='Фарм на паузе' WHERE job='' AND guard=0 AND status='Поиск подходящего стола'"
         )
@@ -238,13 +244,26 @@ class Live:
             self.views.pop(pid, None)
             return ""
 
+    def setup_reserved(self, controller, payload):
+        with self.lock:
+            if not self.setups:
+                return False
+            ref = payload.get("ref")
+            device = controller.devices.get(ref) if ref else None
+            return not device or bool(self.one(
+                "SELECT 1 FROM phones WHERE key=? AND job='onboard'",
+                (identifier(device["code"]),),
+            ))
+
     def manual_action(self, controller, payload):
         with self.lock:
+            if self.setup_reserved(controller, payload):
+                raise ValueError("Сначала завершите настройку этого телефона в Telegram.")
             cfg = self.config()
             if (
                 cfg["farm"]
                 or cfg["delivery"]
-                or self.one("SELECT 1 FROM phones WHERE job!='' AND guard=0")
+                or self.one("SELECT 1 FROM phones WHERE job NOT IN ('','onboard') AND guard=0")
             ):
                 raise ValueError(
                     "Сначала остановите автоматизацию через /pause в Telegram."

@@ -147,6 +147,10 @@ def handler(store, health, operations=None):
                             result = services.sales()
                         elif path == "/api/phone/action" and operations is not None:
                             result = operations.manual_action(phone, p)
+                        elif path == "/api/phone/frame" and operations is not None:
+                            if operations.setup_reserved(phone, p):
+                                raise services.ExternalError("Во время настройки экран доступен только в VSPhone.")
+                            result = phone.handle("frame", p)
                         else:
                             result = phone.handle(path.rsplit("/", 1)[-1], p)
                     except services.ExternalError:
