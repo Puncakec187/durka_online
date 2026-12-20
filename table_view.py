@@ -403,16 +403,57 @@ def first_visible_card(image):
     return (left + 50, 1780)
 
 
-def _single_card(labels, part):
+def _single_card(labels, part, *, max_length=164):
     """Measure the card along its own axes, including on a tilted table."""
     contour = cv.findNonZero(_blob(labels, part))
     short, long = sorted(cv.minAreaRect(contour)[1])
     return (
         70 <= short <= 99
-        and 115 <= long <= 164
+        and 115 <= long <= max_length
         and 1.48 <= long / short <= 1.89
         and cv.contourArea(cv.convexHull(contour)) >= short * long * 0.92
     )
+
+
+def _right_edge_single(white, rect, mark, *, history, trace):
+    """Recheck the whole face, including the strip outside the table crop."""
+    x, y, w, h = rect
+    cx, cy, code = mark
+    dx, dy = cx - x, cy - y
+    if dx > 32 or dy > 32 or white.shape[1] <= x + 106:
+        return False
+    # A second card with an unreadable index often extends past column 451.
+    # Inspect the connected face, ignoring disconnected decorations on the rim.
+    pad = 6
+    patch = white[y - pad : y + h + pad, x - pad :]
+    joined = cv.morphologyEx(patch, cv.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    labels, parts = _parts(joined)
+    faces = [p for p in parts if p[5] >= 3700]
+    if len(faces) != 1:
+        return False
+    face = faces[0]
+    _, left, top, width, height, _ = face
+    if trace is not None:
+        trace[-1]["edge_size"] = [width, height]
+    if abs(left - pad) > 4 or abs(top - pad) > 4:
+        return False
+    if _single_card(labels, face):
+        return True
+    if not (
+        86 <= w <= 104
+        and 151 <= h <= 178
+        and 4 <= dx <= 19
+        and 5 <= dy <= 28
+        and isinstance(code, str)
+        and "?" not in code
+    ):
+        return False
+    # Measure length along the card, not along the image. A slight tilt
+    # increases the bounding box even for a normal single card.
+    if dy <= 18 and _single_card(labels, face, max_length=171):
+        return True
+    # A low corner stays ambiguous until BoardMemory verifies the other pairs.
+    return history and w <= 100 and width <= 106 and height <= 171
 
 
 def _piles(
@@ -446,19 +487,18 @@ def _piles(
         counted += len(visible)
         if trace is not None:
             trace.append({"rect": [x, y, w, h], "marks": visible})
-        overlapping = len(visible) == 1 and (
-            visible[0][1] - y > 32
-            or visible[0][0] - x > 32
-            or not _single_card(labels, part)
-        )
-        # A clipped corner at the right boundary can add a few rows to
-        # the bounding box. This retry only supplies evidence to BoardMemory.
-        edge = edge_defence and x + w == 451
-        if edge and overlapping and 86 <= w <= 100 and 151 <= h <= 171:
-            cx, cy, _ = visible[0]
-            if 4 <= cx - x <= 19 and 5 <= cy - y <= 28:
-                overlapping = False
-        height_limit = 204 if edge and len(visible) == 2 else 199
+        edge = x + w == 451
+        if edge and len(visible) == 1:
+            overlapping = not _right_edge_single(
+                white, (x, y, w, h), visible[0], history=edge_defence, trace=trace
+            )
+        else:
+            overlapping = len(visible) == 1 and (
+                visible[0][1] - y > 32
+                or visible[0][0] - x > 32
+                or not _single_card(labels, part)
+            )
+        height_limit = 204 if edge_defence and edge and len(visible) == 2 else 199
         if (overlapping and not allow_overlap) or not (
             71 <= w <= 166 and 116 <= h <= height_limit and len(visible) in (1, 2)
         ):
