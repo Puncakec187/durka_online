@@ -342,6 +342,8 @@ class TableMemory:
             state.pop("button", None)
             state["moves"] = []
         if state.get("uncertain", True):
+            if state.get("throw_suits") and not self.out:
+                state["attack_limit"] = 5
             return
         hand = state.get("hand", ())
         piles = state.get("piles", ())
@@ -386,6 +388,10 @@ class TableMemory:
             state["discard_conflict"] = tuple(sorted(conflict))
         self.out.difference_update(visible - conflict, hand)
         self.known.difference_update(self.out, visible, hand)
+        if action in ("done", "pass"):
+            # Five attacks until the first discard. A pickup alone does not
+            # lift the limit. After a memory reset prefer the smaller limit.
+            state["attack_limit"] = 6 if self.out - conflict else 5
         state["discarded"] = tuple(sorted(self.out - conflict))
         state["opponent_known"] = tuple(sorted(self.known))
 

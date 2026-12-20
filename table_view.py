@@ -85,6 +85,10 @@ def _ten_neighbour(labels, part, neighbour, scale):
         and u + width - x <= (46 if scale == 2 else 27)
     ):
         return False
+    # In a crowded fan the next card's 1 can be within a few pixels of
+    # this rank. The two digits of one 10 start much closer together.
+    if scale == 2 and u - x > 0.36 * h:
+        return False
     if gap >= -2 * scale:
         return True
     # Do not merge two neighbouring cards. A narrow first stem must be
@@ -279,6 +283,43 @@ def _suit(blob, red):
     return "?"
 
 
+def _board_black_suit(blob, suit):
+    """Distinguish a round club crown from a tapering spade tip."""
+    h, w = blob.shape
+    if suit not in ("S", "C") or not 16 <= w <= 23:
+        return suit
+    # A single pixel can join the two lobes to the crown, moving them
+    # into the second band of _suit. Measure from the top in units of
+    # glyph width so a split stem cannot change the sampling positions.
+    neck = round(w * 0.31)
+    shoulder = round(w * 0.58)
+    rows = blob.mean(axis=1)
+    crown = rows[:neck]
+    wings = rows[neck - 1 : shoulder + 1]
+    if (
+        suit == "S"
+        and 1.04 * w <= h <= 1.35 * w
+        and 0.16 <= rows[:2].mean() <= 0.35
+        and 0.25 <= crown.mean() <= 0.42
+        and crown.max() <= 0.46
+        and np.diff(wings).max() >= 0.21
+        and wings.max() >= 0.75
+        and rows[-neck:].mean() < 0.40
+    ):
+        return "C"
+    if (
+        suit == "C"
+        and 0.85 * w <= h <= w
+        and rows[:2].mean() <= 0.13
+        and crown.mean() < 0.24
+        and wings[-1] >= 0.82
+        and np.diff(wings).max() <= 0.18
+        and np.diff(wings).min() >= -0.06
+    ):
+        return "S"
+    return suit
+
+
 def _trump_and_stock(frame, masks):
     normal = _read_trump(frame, masks[0][325:540, :75], masks[1][325:540, :75])
     if normal[0] != "?" or normal[1] is True:
@@ -414,7 +455,10 @@ def _scan(masks, start, end, hand, *, ink=None, widths=None, isolated=False):
                 rank = _check_rank_shape(
                     rank, mask[start + y : start + y + h, x : x + w], f
                 )
-            code = rank + _suit(suit, i == 0)
+            label = _suit(suit, i == 0)
+            if not hand and i == 1:
+                label = _board_black_suit(suit, label)
+            code = rank + label
             if ink is not None and code[1] == "?":
                 # The rank and the small suit glyph came from the same colour mask.
                 ink[(x, start + y)] = "DH" if i == 0 else "CS"
@@ -887,21 +931,35 @@ def _regular_centers(hand, widths):
     return _aligned_ranks([(x, y, widths[x, y, c]) for x, y, c in hand])
 
 
-def _aligned_ranks(ranks):
+def _aligned_ranks(ranks, *, gap=None):
     # A missing outer card can still leave perfectly even internal gaps.
     # Require both ends of a full fan and a continuous arc of indices.
     centers = [x + w / 2 for x, y, w in ranks]
     if not (16 <= centers[0] <= 43 and 384 <= centers[-1] <= 418):
         return False
-    step = (centers[-1] - centers[0]) / (len(ranks) - 1)
+    step = (centers[-1] - centers[0]) / (len(ranks) - 1 + (gap is not None))
     if not 30 <= step <= 56:
         return False
-    if any(b[0] - a[0] < 24 or not -14 <= b[1] - a[1] <= 4 for a, b in pairwise(ranks)):
+    for i, (a, b) in enumerate(pairwise(ranks), 1):
+        pitch = 2 if gap == i else 1
+        if b[0] - a[0] < 24 or not -14 * pitch <= b[1] - a[1] <= 4:
+            return False
+        if abs(centers[i] - centers[i - 1] - pitch * step) > 7:
+            return False
+        index = i + (gap is not None and i >= gap)
+        if abs(centers[i] - centers[0] - index * step) > 6:
+            return False
+    return True
+
+
+def _interrupted_fan(slots):
+    """One missing interior rank. Never estimate a touch point for the hole."""
+    if not 7 <= len(slots) <= 12 or _spacing_ok(slots):
         return False
-    # Local and global tests reject a doubled corner or an interior hole.
-    return all(abs(b - a - step) <= 7 for a, b in pairwise(centers)) and all(
-        abs(x - centers[0] - i * step) <= 6 for i, x in enumerate(centers)
-    )
+    gaps = [b[0] - a[0] for a, b in pairwise(slots)]
+    if max(gaps) <= 56:
+        return False
+    return _aligned_ranks([p[:3] for p in slots], gap=gaps.index(max(gaps)) + 1)
 
 
 def _rank_slots(layers):
@@ -924,9 +982,14 @@ def _rank_slots(layers):
                 continue
             # Do not pair a narrow rank with the 1 of the following 10.
             for other in marks:
+                # The next card may clip the outer stroke of the zero.
+                # Allow a small ink deficit only beside a narrower 1.
                 if (
-                    area < other[5]
-                    and w <= other[3]
+                    w <= other[3]
+                    and (
+                        area < other[5]
+                        or (area <= 1.10 * other[5] and w + 2 <= other[3])
+                    )
                     and _ten_neighbour(labels, part, other, 2)
                 ):
                     w = other[1] + other[3] - x
@@ -972,17 +1035,26 @@ def _isolated_indices(layers, slots, scale, inset):
     return result
 
 
-def _separate_fan(masks, footer, hand, widths):
+def _separate_fan(masks, footer, hand, widths, *, defence=False):
     """Retry touching suits only when the rank row independently fits a full fan."""
     top = footer - 240
     layers = tuple(m[top:footer] for m in masks)
     slots = _rank_slots(layers)
-    if not 8 <= len(slots) <= 13 or not _aligned_ranks([p[:3] for p in slots]):
+    if not (
+        (8 <= len(slots) <= 13 and _aligned_ranks([p[:3] for p in slots]))
+        or (defence and _interrupted_fan(slots))
+    ):
         return hand
     scans = [
         _isolated_indices(layers, slots, scale, inset)
         for scale, inset in ((0.90, 18), (0.95, 20), (0.92, 22))
     ]
+    # One scale can keep both strokes of a compressed 10 while the others
+    # yield only its suit. Require a second complete read and no conflicts.
+    if min(p[3] for p in slots) >= 73 and any(
+        sum(s.get(i, "?")[0] == "T" for s in scans) == 1 for i in range(len(slots))
+    ):
+        scans.append(_isolated_indices(layers, slots, 0.85, 20))
     found = []
     sizes = {}
     for i, (x, y, w, h, color) in enumerate(slots):
@@ -997,6 +1069,13 @@ def _separate_fan(masks, footer, hand, widths):
         found.append(mark)
         sizes[mark] = w
     known = [c for _, _, c in found if c != "??"]
+    if defence and len(known) != len(set(known)):
+        # A clipped suit can look like its neighbour. Disqualify both
+        # copies, keeping only unrelated independently verified corners.
+        repeated = {c for c in known if known.count(c) > 1}
+        found = [(x, y, "??" if c in repeated else c) for x, y, c in found]
+        known = [c for c in known if c not in repeated]
+        sizes = {mark: slot[2] for mark, slot in zip(found, slots)}
     if (
         len(known) < max(7, len(slots) - 5)
         or len(set(known)) != len(known)
@@ -1014,15 +1093,25 @@ def _separate_fan(masks, footer, hand, widths):
     # Neither a different rank nor a displaced label may overwrite earlier evidence.
     for x, y, c in hand:
         if not any(
-            abs(x - u) <= 4
+            (
+                abs(x - u) <= 4
+                or (
+                    c[0] == "?"
+                    and d[0] == "T"
+                    and 0.13 * slots[i][3] <= x - u <= 0.36 * slots[i][3]
+                )
+            )
             and abs(y - v) <= 5
             and (
                 _compatible_card(c, d)
                 or (
                     d == "??"
-                    and "?" not in c
                     and c not in known
-                    and all(_compatible_card(s.get(i, "??"), c) for s in scans)
+                    and all(
+                        a == "?" or b == "?" or a == b
+                        for s in scans
+                        for a, b in zip(s.get(i, "??"), c)
+                    )
                 )
             )
             for i, (u, v, d) in enumerate(found)
@@ -1946,6 +2035,63 @@ def _faint_hand(image, raw, first, expected, trump, discarded):
     return dict(reads[0], rescanned=True, faint_recheck=True)
 
 
+def _rank_pass(raw, first, second, trump, expected, discarded):
+    """Only Pass is independent of the hidden trump when no ranks match."""
+    hand = raw["hand"]
+    piles = raw["piles"]
+    visible = [c for pair in piles for c in pair if c]
+    if (
+        raw.get("issue") != "trump"
+        or raw["action"] != "pass"
+        or trump not in tuple(SUITS)
+        or not expected
+        or set(hand) != set(expected)
+        or len(set(hand + visible)) != len(hand) + len(visible)
+        or not set(hand + visible).isdisjoint(discarded)
+        or any(b and not beats(b, a, trump) for a, b in piles)
+        or {c[0] for c in hand}.intersection(c[0] for c in visible)
+        or any(
+            not read
+            or read.get("rank_pass_check") != raw["rank_pass_check"]
+            or not _same_read(raw, read)
+            for read in (first, second)
+        )
+    ):
+        return raw
+    result = dict(raw, trump=trump, pass_only=raw["rank_pass_check"], rescanned=True)
+    result["report"] = report(result)
+    return result
+
+
+def _checked_take(raw, first, second, trump, expected, discarded):
+    """Keep only a confirmed button for a stalled, otherwise unreadable fan."""
+    seen = {c for c in raw["hand"] if "?" not in c}
+    # One faint corner is still eligible for precise recovery. Do not
+    # concede a known playable card because its contrast dropped briefly.
+    if (
+        expected
+        and seen < set(expected)
+        and len(expected) - len(seen) == 1
+        and visible_moves(sorted(expected), raw["piles"], trump, "take")
+    ):
+        return raw
+    if (
+        not raw.get("take_check")
+        or raw["trump"] != trump
+        or not {c for pair in raw["piles"] for c in pair if c}.isdisjoint(discarded)
+        or any(
+            not read
+            or read.get("take_check") != raw["take_check"]
+            or not _same_read(raw, read)
+            for read in (first, second)
+        )
+    ):
+        return raw
+    # This point is not actionable. The phone must still wait for a stable
+    # attack, try memory and new reads, then confirm on a separate capture.
+    return dict(raw, fallback_take=raw["take_check"])
+
+
 def recover_frame(
     image,
     raw,
@@ -2008,6 +2154,9 @@ def recover_frame(
     # Area averaging can erase a narrow stroke. Read again from the original
     # RGB pixels with two different filters, without another VSPhone request.
     first = read_table(image, interpolation=cv.INTER_LINEAR, ink_margin=8)
+    if raw.get("rank_pass_check") and first and first.get("rank_pass_check"):
+        second = read_table(image, interpolation=cv.INTER_LANCZOS4, ink_margin=12)
+        return _rank_pass(raw, first, second, trump, expected, discarded)
     if rim:
         second = read_table(image, interpolation=cv.INTER_LANCZOS4, ink_margin=12)
         return _rim_defence(raw, first, second, discarded)
@@ -2053,7 +2202,18 @@ def recover_frame(
         return _shared_cover(raw, first, second, trump, expected, discarded)
     if not _compatible_read(raw, first, trump, expected, attacks or {}):
         if stalled:
-            return _faint_hand(image, raw, first, expected, trump, discarded)
+            fixed = _faint_hand(image, raw, first, expected, trump, discarded)
+            if (
+                fixed is raw
+                and raw.get("take_check")
+                and first
+                and first.get("take_check")
+            ):
+                second = read_table(
+                    image, interpolation=cv.INTER_LANCZOS4, ink_margin=12
+                )
+                return _checked_take(raw, first, second, trump, expected, discarded)
+            return fixed
         return raw
     visible = set(first["hand"]) | {c for pair in first["piles"] for c in pair if c}
     if not visible.isdisjoint(discarded):
@@ -2112,12 +2272,12 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
     original_hand = hand
     if action in ("take", "lead", "done", "pass") and (
         not hand
-        or hand[0][0] > 54
+        or hand[0][0] > 47
         or hand[-1][0] < 260
         or any(b[0] - a[0] > 65 for a, b in pairwise(hand))
         or any("?" in c for _, _, c in hand)
     ):
-        hand = _separate_fan(masks, footer, hand, widths)
+        hand = _separate_fan(masks, footer, hand, widths, defence=action == "take")
     separated = hand if hand is not original_hand else None
     if action in ("lead", "take", "done", "pass"):
         hand = _recover_gap(frame, hand, footer, widths=widths)
@@ -2206,6 +2366,7 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         and 125 < board[0][0] < 175
         and 180 < cv.countNonZero(white[280:440, 271:390]) < 1900
     )
+    pass_layout = complete and action == "pass" and 1 <= len(piles) <= 6
     if trump == "?" or len(piles) > 6 or (action in ("pass", "done") and not piles):
         complete = False
     rechecked = None
@@ -2403,6 +2564,34 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
             result["issue"] = "hand"
         else:
             result["issue"] = "spacing"
+    if (
+        pass_layout
+        and trump == "?"
+        and spaced
+        and fan_ok
+        and not missing
+        and not unknown
+        and len(known) == len(set(known))
+        and _visible_sources(white, hand, footer) == cards
+    ):
+        result["rank_pass_check"] = [
+            round(92 * image.width / 486),
+            round((footer + 48) * image.height / frame.shape[0]),
+        ]
+    if (
+        action == "take"
+        and board_ok
+        and not transfer
+        and isinstance(stock_empty, bool)
+        and result.get("issue") in ("hand", "spacing")
+        and not moves
+        and any(b is None for _, b in piles)
+        and not visible_moves([c for c in cards if "?" not in c], piles, trump, action)
+    ):
+        result["take_check"] = [
+            round(92 * image.width / 486),
+            round((footer + 48) * image.height / frame.shape[0]),
+        ]
     if (
         action == "done"
         and transition
@@ -2750,6 +2939,8 @@ def report(result):
         lines.append("Рука видна частично. Для первого хода сверяю видимые карты.")
     elif result.get("pass_only"):
         lines.append("Для паса сверяю оставшиеся карты с предыдущим ходом.")
+    elif result.get("take_only"):
+        lines.append("Сверяю «Беру» на двух кадрах после повторной проверки руки.")
     elif result.get("done_only"):
         lines.append("Все карты на столе побиты. Рука видна частично, сверяю «Бито».")
     elif result["uncertain"]:

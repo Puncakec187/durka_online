@@ -352,6 +352,20 @@ def _defence(state):
     attacks = [attack for attack, cover in pairs if cover is None]
     if not attacks or not all(targets.get(c) for c in attacks):
         return None
+    if state.get("failed_covers"):
+        # The previous drag settled without changing the table. Use another
+        # assignment from the full plan, keeping the original trump budget.
+        tried = {a for _, a in state["failed_covers"]}
+        plan = _cover_plan(hand, attacks, trump)
+        choices = [(a, c) for a, c in plan if a not in tried]
+        if not choices:
+            # With fewer replies than attacks the only cover may also be
+            # legal against another target omitted from the original plan.
+            choices = _cover_plan(hand, [a for a in attacks if a not in tried], trump)
+            if not choices:
+                return None
+        attack, card = min(choices, key=lambda pair: pair[1][1] == trump)
+        return (*centers[card], *targets[attack])
     if (
         len(attacks) > 1
         and piles is not None
@@ -475,6 +489,10 @@ def _throw_in(state):
     if not _valid_position(hand, centers, piles, trump):
         return None
 
+    if state["action"] == "done" and any(b is None for _, b in piles):
+        return None
+    if len(piles) >= state.get("attack_limit", 6):
+        return tuple(state["button"]) if state.get("button") else None
     moves = visible_moves(hand, piles, trump, state["action"])
     if not moves:
         return tuple(state["button"]) if state.get("button") else None
@@ -505,6 +523,15 @@ def _throw_in(state):
     target = state.get("throw_target", (540, 960))
     if target:
         return (*centers[card], *target)
+    # A packed table can cover every safe drop point before the legal
+    # limit. Finish only on a full reading with actual pile coordinates.
+    # confirm_throw still requires the same decision on the next capture.
+    if (
+        not state.get("uncertain", True)
+        and state.get("button")
+        and all(state.get("targets", {}).get(a) for a, _ in piles)
+    ):
+        return tuple(state["button"])
     return None
 
 
@@ -669,6 +696,13 @@ def confirm_defence(state, action, fresh):
     if not action or state.get("action") != "take" or fresh.get("action") != "take":
         return None
     if not _consistent_hand(state, fresh):
+        return None
+    if (state.get("take_only") or fresh.get("take_only")) and not (
+        state.get("take_only")
+        and fresh.get("take_only")
+        and len(action) == 2
+        and turn(state) == action
+    ):
         return None
     partial = state.get("cover_only") or fresh.get("cover_only")
     if (state.get("edge_defence") or fresh.get("edge_defence")) and (
@@ -862,6 +896,15 @@ def turn(state):
             return tuple(state["pass_only"])
         if state.get("action") == "done" and state.get("done_only"):
             return tuple(state["done_only"])
+        if state.get("action") == "take" and state.get("take_only"):
+            if (
+                state.get("issue") in ("hand", "spacing")
+                and not state.get("moves")
+                and not state.get("cover_only")
+                and state["take_only"] == state.get("fallback_take")
+            ):
+                return tuple(state["take_only"])
+            return None
         if state.get("action") in THROW_ACTIONS:
             return _partial_throw(state)
         return _partial_cover(state)

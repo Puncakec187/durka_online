@@ -159,7 +159,9 @@ def encode(image, state, *, diagnostics=None):
     if state.get("issue") in ("hand", "spacing") or len(state["hand"]) > len(fan):
         top = FOOTER - 240
         slots = tv._rank_slots(tuple(m[top:FOOTER] for m in masks))
-        if 8 <= len(slots) <= 13 and tv._aligned_ranks([p[:3] for p in slots]):
+        if (
+            8 <= len(slots) <= 13 and tv._aligned_ranks([p[:3] for p in slots])
+        ) or tv._interrupted_fan(slots):
             fan = list(fan) + [
                 (x, y + top, "??")
                 for x, y, *_ in slots

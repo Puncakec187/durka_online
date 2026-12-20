@@ -19,6 +19,7 @@ from live import clear_unplayed, identifier, norm, now
 
 BALANCE_INTERVAL = 60
 READ_WARNING_SECONDS = 4
+TAKE_RECHECK_SECONDS = 6
 PROFILE_TAB = (138, 2095)
 SETUP_TAB = (940, 2097)
 CREATE_TABLE = (823, 1800)
@@ -81,6 +82,7 @@ def note(db, pid, view):
 
 class Port:
     _read_stall = None
+    _take_candidate = None
     _diagnostics = None
     _diagnostic_error = False
     _recovery = None
@@ -319,6 +321,7 @@ class Port:
                         g = f["game"] = fixed
         if self.phase == "playing":
             self.memory.observe(g, epoch=self.link.epoch)
+            self._check_stalled_defence(g)
             if self._diagnostics:
                 active = self.db.phone(self.pid)
                 if active and active["job"] == "farm" and active["started"]:
@@ -522,7 +525,7 @@ class Port:
                     data.update(action="swipe", endX=point[2], endY=point[3])
             if active:
                 if self.phase == "playing":
-                    self.link.remember(f["game"])
+                    self.link.remember(f["game"], point)
                 if not self.link.dispatch(lambda: self.control.action(self.s, data)):
                     if self.phase == "playing" and self.link.previous is None:
                         self.last_move = None
@@ -1149,8 +1152,38 @@ class Port:
                 except sqlite3.Error:
                     self._diagnostics = None
 
+    def _check_stalled_defence(self, g):
+        # The local rescans run only for an active farm after CAPTURE_SECONDS.
+        # Let both OCR and hand memory recover a cover before conceding.
+        if (
+            not g.get("fallback_take")
+            or g.get("action") != "take"
+            or not g.get("uncertain")
+            or g.get("moves")
+            or g.get("cover_only")
+            or not self._read_stall
+            or self.link.interrupted
+            or self.memory.own.pending
+        ):
+            self._take_candidate = None
+            return
+        key = (
+            self._read_stall[0],
+            self.link.epoch,
+            vision.defence_key(g),
+            tuple(g["hand"]),
+            g.get("stock_empty"),
+        )
+        stamp = time.monotonic()
+        if not self._take_candidate or self._take_candidate[0] != key:
+            self._take_candidate = (key, stamp)
+        elif stamp - self._take_candidate[1] >= TAKE_RECHECK_SECONDS:
+            g["take_only"] = g["fallback_take"]
+            g["report"] = table_view.report(g)
+
     def _clear_stall(self, reason):
         self._read_stall = None
+        self._take_candidate = None
         self._diagnose("finish", reason)
 
     def _blocked(self, g, p, im, reason=None):
@@ -1211,6 +1244,7 @@ class Port:
             kind == "farm"
             and (
                 g.get("cover_only")
+                or (g.get("action") == "take" and g.get("take_only"))
                 or (g.get("action") == "lead" and g.get("lead_cards"))
                 or (g.get("action") == "pass" and g.get("pass_only"))
                 or (g.get("action") == "done" and g.get("done_only"))
@@ -1313,6 +1347,8 @@ class Port:
         if throwing:
             action = vision.confirm_throw(g, action, fresh)
         elif g["action"] == "take":
+            if g.get("settled_turn") and g.get("failed_covers"):
+                self.link.prepare_cover(fresh)
             action = vision.confirm_defence(g, action, fresh)
         elif g.get("action") == "lead":
             action = vision.confirm_lead(g, action, fresh)
@@ -1360,6 +1396,8 @@ class Port:
             )
         elif g["action"] == "take" and len(action) == 4:
             self.status("Отбиваюсь · " + table_view.cover_label(fresh, action))
+        elif g.get("take_only"):
+            self.status("Беру · после перепроверки руки не удалось подтвердить защиту")
         else:
             self.status("Партия · " + g["report"].splitlines()[0])
         self.act(f, action, kind)

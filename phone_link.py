@@ -320,6 +320,7 @@ class Link:
         self.epoch = 0
         self.previous = None
         self.sent_turn = None
+        self.cover_attempts = ()
         self.completed_at = None
         self.interrupted = False
         self.trump = None
@@ -417,10 +418,15 @@ class Link:
                 return True
         raise RetryLater("Нет подтверждения VSPhone · проверьте стол")
 
-    def remember(self, game):
+    def remember(self, game, point=None):
         self.unconfirmed = None
         self.previous = position(game)
-        self.sent_turn = None if game.get("replan") else _full_turn(game)
+        self.cover_attempts = turn_history.cover_attempts(game, point)
+        self.sent_turn = _full_turn(game)
+        if (point is not None and len(point) != 4) or (
+            game.get("replan") and not self.cover_attempts
+        ):
+            self.sent_turn = None
         self.completed_at = None
         if game.get("trump") in ("S", "H", "D", "C"):
             self.trump = game["trump"]
@@ -449,6 +455,16 @@ class Link:
             and self.sent_turn == _full_turn(game)
         )
 
+    def prepare_cover(self, game):
+        # A connection loss resets hand memory. Carry only the failed targets
+        # across it, and only for a terminal task and the exact same cards.
+        return (
+            self.interrupted
+            and not self.unconfirmed
+            and self._settled(game)
+            and turn_history.retry_cover(game, self.cover_attempts)
+        )
+
     def confirm(self, game, *, receipt=None, point=None):
         if not self.interrupted:
             return True
@@ -468,8 +484,16 @@ class Link:
                     )
             elif not self._settled(game):
                 return False
-            # One new decision only, always using the current capture.
-            game["replan"] = 1
+            elif self.cover_attempts:
+                if not self.prepare_cover(game) or not point or len(point) != 4:
+                    return False
+                target = turn_history._card_at(
+                    game.get("targets", {}), tuple(point[2:])
+                )
+                if not target or target in {a for _, a in self.cover_attempts}:
+                    return False
+            # Always use the current capture. Ordinary turns get one recheck.
+            game.setdefault("replan", 1)
         self.unconfirmed = None
         self.interrupted = False
         self.report("VSPhone снова на связи · продолжаю партию")
@@ -496,7 +520,9 @@ class Link:
             if self.unconfirmed:
                 if not self.unconfirmed.observe(game, receipt):
                     return False
-            elif not self._settled(game):
+            elif not self._settled(game) or (
+                self.cover_attempts and not self.prepare_cover(game)
+            ):
                 return False
             game["settled_turn"] = True
         # A second, independently captured board must agree. Any further

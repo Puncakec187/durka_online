@@ -32,6 +32,73 @@ def _clean(state):
     )
 
 
+def _direct_defence(state):
+    return (
+        state.get("action") == "take"
+        and state.get("trump") in tuple(SUITS)
+        and isinstance(state.get("stock_empty"), bool)
+        and _clean(state)
+        and not any(
+            state.get(k)
+            for k in (
+                "cover_only",
+                "own_card",
+                "restored_table",
+                "restored_sources",
+                "suspect_cover",
+                "discard_conflict",
+                "corrected_attack_suit",
+                "duplicate_hand",
+                "duplicate_defence",
+                "isolated_defence",
+                "edge_defence",
+            )
+        )
+    )
+
+
+def _coverable(state):
+    return {
+        a
+        for a, b in state.get("piles", ())
+        if b is None and any(beats(c, a, state["trump"]) for c in state["hand"])
+    }
+
+
+def cover_attempts(state, point):
+    """Keep identities only for a complete position with several open attacks."""
+    if not point or len(point) != 4 or not _direct_defence(state):
+        return ()
+    open_cards = _coverable(state)
+    if len(open_cards) < 2 or state.get("replan", 0) != len(
+        state.get("failed_covers", ())
+    ):
+        return ()
+    card = _card_at(state.get("centers", {}), tuple(point[:2]))
+    target = _card_at(state.get("targets", {}), tuple(point[2:]))
+    if (
+        card not in state["hand"]
+        or target not in open_cards
+        or not beats(card, target, state["trump"])
+    ):
+        return ()
+    return (*state.get("failed_covers", ()), (card, target))
+
+
+def retry_cover(state, attempts):
+    """A settled, unchanged board permits at most one attempt per open target."""
+    if not attempts or not _direct_defence(state):
+        return False
+    open_cards = _coverable(state)
+    tried = {target for _, target in attempts}
+    if not tried < open_cards or len(tried) != len(attempts):
+        return False
+    state.update(
+        replan=len(attempts), rejected_card=attempts[-1][0], failed_covers=attempts
+    )
+    return True
+
+
 @dataclass
 class Drag:
     card: str
@@ -49,6 +116,7 @@ class Drag:
     unchanged: int = 0
     alternate: str | None = None
     matched_fan: bool = False
+    attempts: tuple = ()
 
 
 class BoardMemory:
@@ -313,6 +381,7 @@ class OwnPlays:
             state.get("replan", 0),
             rejected,
             verified=verified,
+            attempts=cover_attempts(state, point),
         )
 
     def last_cover(self):
@@ -922,6 +991,9 @@ class OwnPlays:
             or time.monotonic() - drag.sent < SETTLE_SECONDS
         ):
             self.waiting = True
+            return
+        if drag.attempts:
+            self.waiting = not retry_cover(state, drag.attempts)
             return
         limit = 2 if action in ("done", "pass") else 1
         if drag.tries >= limit:
