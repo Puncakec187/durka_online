@@ -1,4 +1,4 @@
-"""General position checks based on sessions 45 and 46, without network I/O."""
+"""General position checks based on recorded games, without network I/O."""
 
 from copy import deepcopy
 from unittest import TestCase
@@ -42,6 +42,95 @@ def rescan(raw, first, *, second=None, attacks=None, expected=None, discarded=()
             expected=expected,
             discarded=discarded,
         )
+
+
+class PartialHands(TestCase):
+    def defence(self, xs, card, *, retry=True):
+        labels = ["JS", "QS", "9H", "JH", "6D", card, "JD", "QD", "6C", "JC"]
+        fan = list(zip(xs, [738, 731, 722, 718, 711, 708, 704, 700, 697, 695], labels))
+        board = [(143, 317, "KD"), (170, 328, "QC"), (284, 317, "KC")]
+        piles = [["KD", "QC"], ["KC", None]]
+        image = Image.fromarray(canvas()).resize((1080, 2220))
+        with (
+            patch.object(tv, "_button", return_value="take"),
+            patch.object(tv, "_trump_and_stock", return_value=("C", True)),
+            patch.object(tv, "_read_hand", return_value=fan),
+            patch.object(tv, "_read_board", return_value=(board, piles, True)),
+            patch.object(tv, "_visible_sources", return_value=["JC"]),
+        ):
+            return tv.read_table(
+                image, interpolation=tv.cv.INTER_LINEAR if retry else None
+            )
+
+    def test_game_78_two_complete_reads_prove_no_cover_for_trump_king(self):
+        raw = self.defence(
+            [16, 60, 102, 143, 188, 220, 268, 304, 352, 391], "?D", retry=False
+        )
+        first = self.defence([16, 60, 102, 143, 187, 220, 268, 304, 352, 391], "TD")
+        second = self.defence([16, 60, 102, 144, 186, 220, 269, 305, 353, 391], "TD")
+        self.assertIsNone(turns.turn(raw))
+        self.assertNotIn("button", raw)
+        fixed = rescan(raw, first, second=second)
+        self.assertEqual(fixed["hand"][5], "TD")
+        self.assertFalse(fixed["uncertain"])
+        play(fixed, deepcopy(fixed)).assert_called_once_with(
+            "new", tuple(fixed["button"]), "farm"
+        )
+        conflict = self.defence([16, 60, 102, 144, 186, 220, 269, 305, 366, 391], "TD")
+        for bad in (
+            raw,
+            conflict,
+            {**second, "trump": "H"},
+            {**second, "hand": second["hand"][:-1]},
+        ):
+            self.assertIs(rescan(raw, first, second=bad), raw)
+        self.assertIs(rescan(raw, first, second=second, discarded={"TD"}), raw)
+        self.assertIsNone(turns.confirm_defence(fixed, turns.turn(fixed), raw))
+
+    def lead_frame(self, x=401, card="AD", *, extra=False):
+        fan = [(9, 739, "?S"), (54, 731, "JS"), (92, 724, "TS")]
+        if extra:
+            fan.append((141, 718, "?C"))
+        with patch.object(tv, "_visible_sources", return_value=[card]):
+            return screen(
+                piles=[], action="lead", trump="H", fan=[*fan, (x, 694, card)]
+            )
+
+    def test_game_79_lead_from_isolated_corner_only_on_fresh_confirmation(self):
+        raw = self.lead_frame()
+        self.assertIsNone(turns.turn(raw))
+        frames = []
+        for x in (401, 403):
+            frame = rescan(self.lead_frame(x), self.lead_frame(x, extra=True))
+            self.assertTrue(frame["uncertain"])
+            self.assertNotIn("button", frame)
+            self.assertEqual(frame["lead_cards"], ["AD"])
+            frames.append(frame)
+        first, fresh = frames
+        with patch.object(tv, "first_visible_card", side_effect=AssertionError):
+            play(first, fresh).assert_called_once_with(
+                "new", (*fresh["centers"]["AD"], 540, 960), "farm"
+            )
+        for changed in (
+            raw,
+            {**fresh, "action": "wait"},
+            {**fresh, "trump": "S"},
+            {**fresh, "piles": [["9D", None]]},
+            rescan(self.lead_frame(380), self.lead_frame(380)),
+            rescan(self.lead_frame(card="KD"), self.lead_frame(card="KD")),
+        ):
+            self.assertIsNone(turns.confirm_lead(first, turns.turn(first), changed))
+
+    def test_partial_lead_requires_three_matching_visible_corners(self):
+        raw = self.lead_frame()
+        for changed in (
+            self.lead_frame(365),
+            self.lead_frame(card="KD"),
+            {**raw, "lead_check": {}},
+            {**raw, "piles": [["8D", None]]},
+        ):
+            self.assertIs(rescan(raw, raw, second=changed), raw)
+        self.assertIs(rescan(raw, raw, discarded={"AD"}), raw)
 
 
 class Duplicates(TestCase):

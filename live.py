@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS orders(oid TEXT PRIMARY KEY, buyer TEXT, uid TEXT, ts
 CREATE UNIQUE INDEX IF NOT EXISTS busy ON orders(phone) WHERE phone IS NOT NULL AND state='paid' AND stage IN ('assigned','play','review','receipt');
 CREATE TABLE IF NOT EXISTS games(id INTEGER PRIMARY KEY, phone INTEGER, ts INTEGER, seconds INTEGER,
     delta INTEGER, opponent TEXT, oid TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS farm_reviews(id INTEGER PRIMARY KEY,phone INTEGER,ts INTEGER,
+    started INTEGER,stake INTEGER,baseline INTEGER,balance INTEGER,seen INTEGER,
+    phase TEXT,opponent TEXT,reason TEXT);
 CREATE TABLE IF NOT EXISTS blocks(id INTEGER PRIMARY KEY, nick TEXT, norm TEXT UNIQUE, added INTEGER, source TEXT);
 CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY, ts INTEGER, note TEXT);
 """
@@ -132,6 +135,8 @@ class Live:
         self.session_start = now()
         self.halt = False
         self.refresh = threading.Event()
+        self.market_refresh = threading.Event()
+        self.next_play = 0.0
         self.ports = {}
         self.active = set()
         self.current = set()
@@ -291,6 +296,16 @@ class Live:
                     self.sql("DELETE FROM removed_phones WHERE key=?", (key,))
                     removed.pop(key)
                 refs[pid] = code
+            # Keep the active worker through a partial inventory. The pad is
+            # offline until a positive status for this exact key comes back.
+            for p in self.sql(
+                "SELECT id,key FROM phones WHERE job='farm' AND enabled=1 "
+                "AND started>0 AND guard=0 AND online=0"
+            ):
+                pid = p["id"]
+                previous = self.refs.get(pid)
+                if pid not in refs and previous and identifier(previous) == p["key"]:
+                    refs[pid] = previous
             self.refs = refs
             self.info.update(vs=now(), vs_error="")
 
@@ -583,6 +598,114 @@ class Live:
                         raise
                     break
 
+    def reset_token(self, p):
+        """Bind the confirmation to the guarded assignment, not a balance reading."""
+        if (
+            not p
+            or not p["guard"]
+            or p["oid"]
+            or p["job"] == "farm"
+            and (not p["enabled"] or p["status"] == TRIAL_STATUS)
+            or p["job"] not in ("", "farm")
+            and not (
+                p["job"] == "delivery" and p["status"] == "Статус заказа изменился"
+            )
+            or self.one(
+                "SELECT 1 FROM orders WHERE phone=? AND state='paid'", (p["id"],)
+            )
+        ):
+            return ""
+        fields = ("key", "changed", "job", "started", "stake", "baseline")
+        return identifier(json.dumps([p[k] for k in fields]))
+
+    def reset_guard(self, pid, token):
+        """Never discard the only evidence of a started game when releasing a guard."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                p = self.phone(pid)
+                if not token or token != self.reset_token(p):
+                    raise ValueError("Задание изменилось")
+                port = self.ports.get(pid)
+                if port:
+                    port.reset()
+                message = ""
+                if p["job"] == "delivery" and p["started"]:
+                    # The order stopped being payable mid-game. Explicit
+                    # release is not proof of delivery or farm income.
+                    message = "Заказ снят с выдачи. Перевод не подтверждён."
+                    self.log(
+                        f"Телефон {p['display_number']} · {message} Старт {p['started']} · ставка {p['stake']} · баланс {p['baseline']} → {p['balance']}"
+                    )
+                if p["job"] == "farm" and p["started"]:
+                    stamp = now()
+                    stake = p["stake"]
+                    seen = p["seen"] or 0
+                    delta = None
+                    if (
+                        p["online"]
+                        and p["phase"] == "profile"
+                        and 0 <= stamp - seen <= 90
+                        and 0 < seen - p["started"] <= 1200
+                        and stake in market.STAKES
+                        and type(p["baseline"]) is int
+                        and p["baseline"] >= stake
+                        and type(p["balance"]) is int
+                        and p["balance"] >= 0
+                    ):
+                        delta = p["balance"] - p["baseline"]
+                    # Only the full stake loss or the observed 96% payout is
+                    # unambiguous. A stale/unchanged balance is not a draw.
+                    if delta is not None and (
+                        delta == -stake or 100 * delta == 96 * stake
+                    ):
+                        self._insert_game(p, delta, seen)
+                        message = f"Партия сверена по профилю · {delta:+} кр."
+                    else:
+                        self.sql(
+                            """INSERT INTO farm_reviews(phone,ts,started,stake,baseline,balance,
+                               seen,phase,opponent,reason) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                            (
+                                pid,
+                                stamp,
+                                p["started"],
+                                stake,
+                                p["baseline"],
+                                p["balance"],
+                                p["seen"],
+                                p["phase"],
+                                p["opponent"],
+                                p["status"],
+                            ),
+                        )
+                        message = "Результат не подтверждён. Партия сохранена для ручной сверки."
+                    self.log(
+                        f"Телефон {p['display_number']} · {message} Старт {p['started']} · ставка {stake} · баланс {p['baseline']} → {p['balance']}"
+                    )
+                self.sql(
+                    """UPDATE phones SET guard=0,job='',started=NULL,status='',enabled=0,
+                       baseline=NULL,stake=0,opponent='' WHERE id=? AND oid='' AND guard=1""",
+                    (pid,),
+                )
+                self.db.commit()
+                return message
+            except Exception:
+                self.db.rollback()
+                raise
+
+    def _insert_game(self, p, delta, stamp):
+        self.sql(
+            "INSERT INTO games(phone,ts,seconds,delta,opponent,oid) VALUES(?,?,?,?,?,?)",
+            (
+                p["id"],
+                stamp,
+                max(0, stamp - p["started"]),
+                delta,
+                norm(p["opponent"]),
+                p["oid"],
+            ),
+        )
+
     def record(self, pid, delta, net=None):
         with self.lock:
             p = self.phone(pid)
@@ -590,17 +713,7 @@ class Live:
                 return
             self.db.execute("BEGIN IMMEDIATE")
             try:
-                self.sql(
-                    "INSERT INTO games(phone,ts,seconds,delta,opponent,oid) VALUES(?,?,?,?,?,?)",
-                    (
-                        pid,
-                        now(),
-                        max(0, now() - p["started"]),
-                        delta,
-                        norm(p["opponent"]),
-                        p["oid"],
-                    ),
-                )
+                self._insert_game(p, delta, now())
                 self.sql(
                     "UPDATE phones SET started=NULL,job='',oid='',opponent='',stake=0,baseline=NULL,status='Партия завершена' WHERE id=?",
                     (pid,),
@@ -723,12 +836,23 @@ class Live:
                         (pid,),
                     )
 
+    def play_delay(self):
+        """Stagger simultaneous touches without locking during I/O or sleep."""
+        with self.lock:
+            stamp = time.monotonic()
+            start = max(self.next_play, stamp)
+            self.next_play = start + 0.20
+            return start - stamp
+
     def watch(self, stop):
-        next_sales = next_vs = next_lots = next_chat = 0
+        """Phone availability and worker startup must never wait for FunPay."""
+        next_vs = 0
         vs_delay = 1
         while not stop.is_set():
             force = self.refresh.is_set()
-            self.refresh.clear()
+            if force:
+                self.refresh.clear()
+                self.market_refresh.set()
             if services.connected()["vs"] and (force or now() >= next_vs):
                 try:
                     self.inventory()
@@ -744,12 +868,26 @@ class Live:
                         (TRIAL_STATUS,),
                     )
                     next_vs = now() + (3 if offline_game else 45)
+            try:
+                self.start_monitors(stop)
+            except Exception:  # noqa: BLE001 - retry worker startup on the next tick
+                self.info["vs_error"] = "Проверьте запуск наблюдения за телефонами"
+            stop.wait(1)
+
+    def watch_market(self, stop):
+        next_sales = next_lots = next_chat = 0
+        while not stop.is_set():
+            force = self.market_refresh.is_set()
+            if force:
+                self.market_refresh.clear()
             if services.connected()["funpay"] and (force or now() >= next_sales):
                 try:
                     self.sales()
                 except Exception:  # noqa: BLE001 - keep other providers running
                     self.info["fp_error"] = "Продажи не обновлены"
                 next_sales = now() + 45
+            if stop.is_set():
+                break
             if services.connected()["funpay"] and (force or now() >= next_lots):
                 try:
                     self.info["offers"] = market.count_offers()
@@ -757,8 +895,7 @@ class Live:
                     self.info["offers"] = None
                 next_lots = now() + 300
             try:
-                self.start_monitors(stop)
-                if self.config()["chat"] and now() >= next_chat:
+                if not stop.is_set() and self.config()["chat"] and now() >= next_chat:
                     self.allocate()
                     for row in self.sql(
                         "SELECT oid FROM orders WHERE state='paid' AND stage IN ('new','nick','nick_ok','balance','balance_ok','room','assigned','progress') ORDER BY touched LIMIT 8"
@@ -784,7 +921,12 @@ class Live:
 def run(live, stop, health):
     import live_ui
 
-    threading.Thread(target=live.watch, args=(stop,), daemon=True).start()
+    threading.Thread(
+        target=live.watch, args=(stop,), name="VSPhone-inventory", daemon=True
+    ).start()
+    threading.Thread(
+        target=live.watch_market, args=(stop,), name="FunPay", daemon=True
+    ).start()
     while not stop.is_set():
         health["live"] = live.summary()
         if services.connected()["telegram"]:

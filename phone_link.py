@@ -130,7 +130,9 @@ class Observation:
 def classify(error):
     """Return whether recovery is possible and whether dispatch was ruled out."""
     if not isinstance(error, HTTPError):
-        return isinstance(error, NETWORK), isinstance(error, vsphone.BeforeDispatch)
+        return isinstance(error, NETWORK), isinstance(
+            error, (vsphone.BeforeDispatch, services.RateLimited)
+        )
     with error:
         if error.code not in (408, 409, 429, 500, 502, 503, 504):
             return False, False
@@ -165,29 +167,57 @@ def _readable(game):
     # The turn controller still needs a matching legal move on two frames.
     if game.get("action") == "take" and game.get("cover_only"):
         return bool(game.get("centers") and game.get("targets") and game.get("piles"))
+    if game.get("action") == "lead" and game.get("lead_cards"):
+        return bool(game.get("centers") and game.get("piles") == [])
+    if game.get("action") in ("done", "pass") and game.get(game["action"] + "_only"):
+        return bool(game.get("piles"))
     return not game.get("uncertain", True) or (
         game.get("action") in ("done", "pass") and bool(game.get("throw_suits"))
     )
 
 
+def _full_turn(game):
+    """Exact card identities for rechecking an acknowledged gesture. No pixels."""
+    if (
+        game.get("action") not in ("lead", "take", "done", "pass")
+        or not isinstance(game.get("stock_empty"), bool)
+        or not turn_history._clean(game)
+        or game.get("own_card")
+        or game.get("restored_table")
+    ):
+        return None
+    return (
+        game["action"],
+        tuple(game["hand"]),
+        tuple(map(tuple, game["piles"])),
+        game["trump"],
+        game["stock_empty"],
+    )
+
+
 class Link:
-    def __init__(self, check, report):
+    def __init__(self, check, report, trace=None):
         self.check = check  # Verify ownership and return current online status.
         self.report = report
+        self.trace = trace
         self.epoch = 0
         self.previous = None
+        self.sent_turn = None
+        self.completed_at = None
         self.interrupted = False
         self.trump = None
         self.candidate = None
 
-    def lost(self, *, quiet=False):
+    def lost(self, *, quiet=False, reason=None):
         self.epoch += 1
         self.candidate = None
         if not self.interrupted and not quiet:
+            if self.trace and reason:
+                self.trace(reason)
             self.report("Связь с VSPhone прервалась · сверяю экран")
         self.interrupted = True
 
-    def read(self, fetch, *, minimum=0.8, deadline=None):
+    def read(self, fetch, *, minimum=0.8, deadline=None, source="кадр"):
         """Retry only a stateless read. No coordinate or command is saved here."""
         if deadline is None:
             deadline = time.monotonic() + RECONNECT_SECONDS
@@ -207,11 +237,14 @@ class Link:
                 except NETWORK as exc:
                     if not classify(exc)[0]:
                         raise
+                    reason = f"{source} · {type(exc).__name__}"
                 else:
                     if attempt:
                         self.check()
                     return result
-            self.lost()
+            else:
+                reason = "нет актуального статуса телефона"
+            self.lost(reason=reason)
         raise RetryLater("Связь с VSPhone не восстановлена · проверьте партию")
 
     def online(self):
@@ -226,10 +259,11 @@ class Link:
             if not retry:
                 raise
             if not_sent:
-                # The local controller rejected this before any touch. Permit
+                # The controller or provider refused the request. Permit
                 # a new decision on the same cards after two fresh observations.
                 self.previous = None
-            self.lost()
+            result = "отклонено" if not_sent else "результат неизвестен"
+            self.lost(reason=f"касание · {type(exc).__name__} · {result}")
             return False
         return True
 
@@ -240,7 +274,7 @@ class Link:
             if time.monotonic() >= deadline:
                 break
             time.sleep(first if attempt == 0 and first is not None else interval)
-            state = self.read(query, deadline=deadline)
+            state = self.read(query, deadline=deadline, source="статус команды")
             if state.get("stage") != "missing":
                 stage = state.get("stage", "unknown")
             if defer and state.get("pending") and attempt >= 2:
@@ -248,14 +282,14 @@ class Link:
                 # this exact task while observing the screen. Never resend it.
                 raise AwaitingTask(stage)
             if state.get("uncertain") or (defer and state.get("expired")):
-                self.lost()
+                self.lost(reason="нет подтверждения команды")
                 return
             if not state["pending"]:
                 if not state["done"]:
                     if (
                         card_drag
                         and state.get("rejected") is True
-                        and not self.interrupted
+                        and (not self.interrupted or defer)
                     ):
                         self.report("VSPhone отклонил перетаскивание · сверяю стол")
                         return False
@@ -265,8 +299,23 @@ class Link:
 
     def remember(self, game):
         self.previous = position(game)
+        self.sent_turn = None if game.get("replan") else _full_turn(game)
+        self.completed_at = None
         if game.get("trump") in ("S", "H", "D", "C"):
             self.trump = game["trump"]
+
+    def completed(self):
+        # Only a final provider status clears the risk of a late gesture.
+        # A timeout, missing receipt or expired task never calls this.
+        self.completed_at = time.monotonic()
+
+    def _settled(self, game):
+        return (
+            self.completed_at is not None
+            and time.monotonic() - self.completed_at >= turn_history.SETTLE_SECONDS
+            and self.sent_turn is not None
+            and self.sent_turn == _full_turn(game)
+        )
 
     def confirm(self, game):
         if not self.interrupted:
@@ -277,6 +326,11 @@ class Link:
             or self.candidate != (position(game), game.get("action"), game.get("trump"))
         ):
             return False
+        if self.previous == position(game):
+            if not self._settled(game):
+                return False
+            # One new decision only, always using the current capture.
+            game["replan"] = 1
         self.interrupted = False
         self.report("VSPhone снова на связи · продолжаю партию")
         return True
@@ -296,7 +350,9 @@ class Link:
         if self.trump and self.trump != game["trump"]:
             raise Disconnected("После обрыва изменился козырь · проверьте стол")
         if self.previous == position(game):
-            return False
+            if not self._settled(game):
+                return False
+            game["settled_turn"] = True
         # A second, independently captured board must agree. Any further
         # network failure invalidates this candidate before dispatch.
         self.candidate = (position(game), game["action"], game["trump"])

@@ -24,6 +24,10 @@ class TemporaryError(ExternalError, vsphone.TransportError):
     """Transient upstream failure. Never retry a write on this signal."""
 
 
+class RateLimited(TemporaryError):
+    """Explicit rate rejection with no task receipt."""
+
+
 class UnchangedMessage(ExternalError):
     pass
 
@@ -46,6 +50,18 @@ def fetch(url, headers, body=None, timeout=15):
         code = getattr(err, "code", None)
         if isinstance(err, urllib.error.HTTPError):
             with err:
+                if code == 429:
+                    try:
+                        body = json.loads(err.read(4096) or b"{}")
+                    except (ValueError, OSError, IncompleteRead):
+                        body = None
+                    if (
+                        isinstance(body, dict)
+                        and not body.get("data")
+                        and not body.get("taskId")
+                        and str(body.get("code", 429)) == "429"
+                    ):
+                        raise RateLimited("Слишком частые запросы · HTTP 429") from None
                 if (
                     code == 400
                     and url.endswith("/editMessageText")
@@ -90,8 +106,14 @@ def vs_request(path, params=None):
         response = json.loads(fetch("https://api.vsphone.com" + uri, headers, body, timeout=6))
     except json.JSONDecodeError:
         raise TemporaryError("Неполный ответ VSPhone") from None
+    if not isinstance(response, dict) or (
+        "data" not in response and str(response.get("code")) == "200"
+    ):
+        raise TemporaryError("Неполный ответ VSPhone")
     if str(response.get("code")) != "200":
         code = str(response.get("code"))
+        if code == "429" and not response.get("data") and not response.get("taskId"):
+            raise RateLimited("VSPhone отклонил запрос · 429")
         if code in ("408", "429", "500", "502", "503", "504"):
             raise TemporaryError("VSPhone временно недоступен")
         raise ExternalError("VSPhone отклонил запрос" + (" · " + code if code.isdigit() else ""))

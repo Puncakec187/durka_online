@@ -1,4 +1,4 @@
-"""Game 50. Recorded fan corners, synthetic felt, no device access."""
+"""Games 50 and 77. Recorded fan corners, synthetic felt, no device access."""
 
 from copy import deepcopy
 from unittest import TestCase
@@ -9,6 +9,86 @@ from test_recovery_turns import screen
 
 import live_turns as turns
 import strategy
+
+
+class CoveredThrow(TestCase):
+    def sent_throw(self, *, count=2, rejected=False):
+        memory = strategy.TableMemory()
+        for _ in range(count):
+            before = view("6S 8S KC TD JD", [["JC", "AC"]], trump="H")
+            memory.observe(before)
+        point = turns.turn(before)
+        self.assertEqual(point[:2], tuple(before["centers"]["JD"]))
+        memory.played(before, point, rejected=rejected)
+        return memory
+
+    def covered(self, action="done", shift=0):
+        fan = [(18, 738, "6S"), (126, 721, "8S"), (231, 708, "KC"), (333, 699, "TD")]
+        return screen(
+            ["6S", "8S", "KC", "TD"],
+            [["JC", "AC"], ["J?", "KD"]],
+            action,
+            trump="H",
+            fan=[(x + shift, y, card) for x, y, card in fan],
+        )
+
+    def test_game_77_cover_before_first_clear_frame(self):
+        memory = self.sent_throw()
+        wait = self.covered("wait")
+        memory.observe(wait)
+        self.assertIsNone(turns.turn(wait))
+        first, fresh = self.covered(), self.covered(shift=3)
+        self.assertIsNone(turns.turn(first))
+        memory.observe(first)
+        self.assertNotIn("JD", memory.own.confirmed)
+        memory.observe(fresh)
+        self.assertIn("JD", memory.own.confirmed)
+        later = self.covered()
+        memory.observe(later)
+        for frame in (first, fresh, later):
+            self.assertEqual(frame["piles"], [["JC", "AC"], ["JD", "KD"]])
+            self.assertEqual(frame["own_card"], "JD")
+        play(first, fresh).assert_called_once_with(
+            "new", (*fresh["centers"]["KC"], *fresh["throw_target"]), "farm"
+        )
+
+    def test_another_rank_suit_and_insertion_point(self):
+        memory = strategy.TableMemory()
+        for _ in range(2):
+            before = view("6C 7C 8S TD QS", [["8D", "AD"]], trump="H")
+            memory.observe(before)
+        memory.played(before, turns.turn(before))
+        frame = screen(
+            ["6C", "7C", "TD", "QS"], [["8?", "JS"], ["8D", "AD"]], trump="H"
+        )
+        frame["attack_check"]["ink"] = "CS"
+        memory.observe(frame)
+        self.assertEqual(frame["piles"][0], ["8S", "JS"])
+
+    def test_insufficient_or_conflicting_evidence_blocks_throw(self):
+        template = self.covered()
+        for options in ({"count": 1}, {"rejected": True}):
+            with self.subTest(options=options):
+                memory = self.sent_throw(**options)
+                frame = deepcopy(template)
+                memory.observe(frame)
+                self.assertIsNone(turns.turn(frame))
+        for change in (
+            {"stock_empty": True},
+            {"attack_check": {**template["attack_check"], "ink": "CS"}},
+            {"hand": ["6S", "8S", "KC", "TD", "JD"]},
+            {"piles": [["JC", "QC"], ["J?", "KD"]]},
+            {"piles": [["JC", "AC"], ["Q?", "KD"]]},
+            {"piles": [["JC", "AC"], ["J?", "9D"]]},
+            {"piles": [["JC", "AC"], ["J?", "KH"], ["KD", "AD"]]},
+        ):
+            with self.subTest(change=change):
+                memory = self.sent_throw()
+                frame = {**deepcopy(template), **change}
+                memory.observe(frame)
+                self.assertNotIn("own_card", frame)
+                self.assertIsNone(turns.turn(frame))
+
 
 CASES = (
     (

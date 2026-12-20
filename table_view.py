@@ -415,7 +415,15 @@ def _single_card(labels, part):
     )
 
 
-def _piles(white, marks, *, allow_overlap=False, trace=None, recheck_pairs=False):
+def _piles(
+    white,
+    marks,
+    *,
+    allow_overlap=False,
+    trace=None,
+    recheck_pairs=False,
+    edge_defence=False,
+):
     # Detect physical piles independently from ranks to catch hidden/partial cards.
     layer = white[171:636, 49:451].copy()
     layer[220:345, :26] = 0  # truncation of the trump card on the left
@@ -443,8 +451,16 @@ def _piles(white, marks, *, allow_overlap=False, trace=None, recheck_pairs=False
             or visible[0][0] - x > 32
             or not _single_card(labels, part)
         )
+        # A clipped corner at the right boundary can add a few rows to
+        # the bounding box. This retry only supplies evidence to BoardMemory.
+        edge = edge_defence and x + w == 451
+        if edge and overlapping and 86 <= w <= 100 and 151 <= h <= 171:
+            cx, cy, _ = visible[0]
+            if 4 <= cx - x <= 19 and 5 <= cy - y <= 28:
+                overlapping = False
+        height_limit = 204 if edge and len(visible) == 2 else 199
         if (overlapping and not allow_overlap) or not (
-            71 <= w <= 166 and 116 <= h <= 199 and len(visible) in (1, 2)
+            71 <= w <= 166 and 116 <= h <= height_limit and len(visible) in (1, 2)
         ):
             complete = False
         elif len(visible) == 2:
@@ -596,7 +612,7 @@ def _spacing_ok(hand):
     )
 
 
-def _ten_spacing(hand):
+def _ten_spacing(hand, *, retry=False):
     """Check a dense fan using rank centres. Keep the original drag coordinates."""
     if len(hand) < 10 or any("?" in c for _, _, c in hand):
         return False
@@ -611,7 +627,18 @@ def _ten_spacing(hand):
         return False
     centers = [x + (8 if card[0] == "T" else 0) for x, _, card in hand]
     gaps = [b - a for a, b in pairwise(centers)]
-    return min(gaps) >= 36 and max(gaps) <= min(52, min(gaps) * 1.30)
+    if min(gaps) < 36 or max(gaps) > 52:
+        return False
+    if max(gaps) <= min(gaps) * 1.30:
+        return True
+    # One shifted corner shortens one gap and lengthens the next. On the
+    # two retry scans only, also check every rank against the full fan.
+    step = (centers[-1] - centers[0]) / (len(centers) - 1)
+    return (
+        retry
+        and max(gaps) <= 48
+        and all(abs(x - (centers[0] + i * step)) <= 5 for i, x in enumerate(centers))
+    )
 
 
 def _wide_pair(white, hand, footer):
@@ -667,16 +694,22 @@ def _visible_sources(white, hand, footer, *, include_gaps=False):
 
 def _reread_large_hand(frame, hand, footer):
     """Resolve compressed indices only on agreement of two full, aligned scans."""
-    if len(hand) < 10 or not any("?" in c for _, _, c in hand):
+    if len(hand) < 8 or not any("?" in c for _, _, c in hand):
         return hand
-    if not (_spacing_ok(hand) or _compact_fan(hand)):
+    # A missing 10 can itself be the reason the raw gaps look uneven.
+    # Reject overlaps and jumps here, check the exact spacing after decoding.
+    if any(
+        not 32 <= b[0] - a[0] <= 90 or abs(a[1] - b[1]) > 14 for a, b in pairwise(hand)
+    ):
         return hand
     top = footer - 240
     prior = None
     for margin in (5, 11):
         layers = _masks(frame[top:footer], red_margin=margin, black_margin=margin)
         scan = [(x, y + top, c) for x, y, c in _read_hand(layers, 240)]
-        if len(scan) != len(hand) or not (_spacing_ok(scan) or _compact_fan(scan)):
+        if len(scan) != len(hand) or not (
+            _spacing_ok(scan) or _compact_fan(scan) or _ten_spacing(scan)
+        ):
             return hand
         if len({c for _, _, c in scan}) != len(scan):
             return hand
@@ -851,6 +884,43 @@ def _recheck_done(white, board, piles, cards, trump):
     return None
 
 
+def _obscured_pair(white, board, piles, hand, trump):
+    """Keep evidence only when one unreadable interior mark hid a legal cover."""
+    marks = [m for m in board if m[2] != "??"]
+    if len(marks) != len(board) - 1 or len(marks) != 2 * len(piles):
+        return None
+    outlines = []
+    checked, valid = _piles(white, marks, trace=outlines)
+    if (
+        not valid
+        or len(checked) != len(piles)
+        or any(not b or not beats(b, a, trump) for a, b in checked)
+        or visible_moves(hand, checked, trump, "done")
+    ):
+        return None
+    changed = [i for i, (old, new) in enumerate(zip(piles, checked)) if old != new]
+    if len(changed) != 1:
+        return None
+    i = changed[0]
+    attack, cover = checked[i]
+    if piles[i] != [attack, None]:
+        return None
+    x, y, _ = next(m for m in board if m[2] == "??")
+    for box in outlines:
+        left, top, width, height = box["rect"]
+        if not (left <= x < left + width and top <= y < top + height):
+            continue
+        corners = box["marks"]
+        # A third corner along the top edge may be a real card.
+        if (
+            [m[2] for m in corners] == [attack, cover]
+            and x > corners[1][0]
+            and y >= max(m[1] for m in corners) + 12
+        ):
+            return {"piles": checked, "pair": (attack, cover)}
+    return None
+
+
 def _extra_index(hand):
     """A low mark inside the fan, off the line joining two actual corners."""
     for i, (x, y, code) in enumerate(hand[1:-1], 1):
@@ -942,8 +1012,48 @@ def _duplicate_read(raw, read, expected, attacks):
     )
 
 
+def _attack_suit_read(raw, read, expected, attacks):
+    """Only one illegal pair may change, and only its attack's same-colour suit."""
+    hand, piles, trump = raw["hand"], read["piles"], raw["trump"]
+    geometry = raw["attack_check"]
+    if (
+        raw.get("issue") != "board"
+        or raw["action"] not in ("done", "pass")
+        or not isinstance(raw.get("stock_empty"), bool)
+        or trump not in tuple(SUITS)
+        or hand != read["hand"]
+        or (expected and set(hand) != set(expected))
+        or set(geometry.get("centers", {})) != set(hand)
+        or set(read.get("centers", {})) != set(hand)
+        or not geometry.get("button")
+        or read.get("button") != geometry["button"]
+        or not 1 <= len(piles) <= 6
+    ):
+        return False
+    changed = [(old, new) for old, new in zip(raw["piles"], piles) if old != new]
+    if len(changed) != 1:
+        return False
+    (seen, cover), (fixed, other) = changed[0]
+    if (
+        not seen
+        or not fixed
+        or not cover
+        or cover != other
+        or seen[0] != fixed[0]
+        or {seen[1], fixed[1]} not in ({"S", "C"}, {"H", "D"})
+        or beats(cover, seen, trump)
+        or any(b and not beats(b, a, trump) for a, b in piles)
+    ):
+        return False
+    cards = [*hand, *(c for pair in piles for c in pair if c)]
+    current = dict(piles)
+    return len(cards) == len(set(cards)) and all(
+        a in current and (b is None or current[a] == b) for a, b in attacks.items()
+    )
+
+
 def _compatible_read(raw, read, trump, expected, attacks):
-    """Fill gaps or resolve a proven duplicate. Keep all other faces fixed."""
+    """Fill gaps or repair a provably impossible position."""
     if (
         not read
         or read.get("uncertain", True)
@@ -958,6 +1068,8 @@ def _compatible_read(raw, read, trump, expected, attacks):
     if raw.get("issue") == "duplicate":
         return _duplicate_read(raw, read, expected, attacks)
     geometry = raw.get("attack_check")
+    if geometry and not geometry.get("ink"):
+        return _attack_suit_read(raw, read, expected, attacks)
     for pair, other in zip(raw["piles"], read["piles"]):
         if not all(_compatible_card(a, b) for a, b in zip(pair, other)):
             return False
@@ -1003,14 +1115,255 @@ def _same_read(first, second):
     return all(first.get(key) == second.get(key) for key in ("button", "throw_target"))
 
 
-def recover_frame(image, raw, *, trump=None, expected=None, discarded=(), attacks=None):
+def _visible_lead(raw, first, second, trump, discarded):
+    """Keep the fan uncertain. Only a clear, isolated corner can start a trick."""
+    if trump not in (None, "?", raw["trump"]):
+        return raw
+    candidates = dict(raw["lead_check"])
+    for read in (first, second):
+        if (
+            not read
+            or not read.get("lead_check")
+            or read.get("piles") != []
+            or any(read.get(k) != raw[k] for k in ("action", "trump", "stock_empty"))
+        ):
+            return raw
+        corners = read["lead_check"]
+        candidates = {
+            c: xy
+            for c, xy in candidates.items()
+            if c in corners
+            and c not in discarded
+            and all(abs(a - b) <= 16 for a, b in zip(xy, corners[c]))
+        }
+    if not candidates:
+        return raw
+    result = dict(
+        raw,
+        lead_cards=list(candidates),
+        centers={**raw.get("centers", {}), **candidates},
+    )
+    result["report"] = report(result)
+    return result
+
+
+def _covered_done(raw, first, second, trump, expected, discarded):
+    """Release only Done when the board is clear but the fan is cropped."""
+    if trump not in (None, "?", raw["trump"]):
+        return raw
+    table = {c for pair in raw["piles"] for c in pair}
+    if not table.union(raw["hand"]).isdisjoint(discarded):
+        return raw
+    # A missing corner may still offer a known throw. Let a better read
+    # resolve that case rather than ending the attack prematurely.
+    ranks = {c[0] for c in table}
+    if expected and (
+        not set(raw["hand"]).issubset(expected)
+        or any(c[0] in ranks for c in expected if c not in table)
+    ):
+        return raw
+    for read in (first, second):
+        if (
+            not read
+            or read.get("done_check") != raw["done_check"]
+            or not _same_read(raw, read)
+        ):
+            return raw
+    result = dict(raw, done_only=raw["done_check"])
+    result["report"] = report(result)
+    return result
+
+
+def _shared_cover(raw, partial, full, trump, expected, discarded):
+    """Two reads agree on a cover, but one lost a different hand corner."""
+    if (
+        raw.get("action") != "take"
+        or raw.get("issue") != "hand"
+        or partial.get("issue") != "spacing"
+        or not partial.get("cover_only")
+        or not _compatible_read(raw, full, trump, expected, {})
+        or any(
+            raw.get(k) != read.get(k)
+            for read in (partial, full)
+            for k in ("action", "piles", "trump", "stock_empty")
+        )
+    ):
+        return raw
+    hand = full["hand"]
+    visible = set(hand) | {c for pair in full["piles"] for c in pair if c}
+    if (
+        len(raw["hand"]) != len(hand)
+        or len(partial["hand"]) + 1 != len(hand)
+        or not visible.isdisjoint(discarded)
+        or not any(
+            "?" in c and hand[:i] + hand[i + 1 :] == partial["hand"]
+            for i, c in enumerate(raw["hand"])
+        )
+    ):
+        return raw
+    for key in ("centers", "targets"):
+        for card, xy in partial[key].items():
+            other = full[key].get(card)
+            if not other or any(abs(x - y) > 16 for x, y in zip(xy, other)):
+                return raw
+    # Keep only verified same-suit drags. Never infer Take or learn the
+    # unconfirmed card from the single scan that could read it.
+    sources = [
+        c
+        for c in partial["cover_cards"]
+        if any(
+            not b and a[1] == c[1] and beats(c, a, full["trump"])
+            for a, b in full["piles"]
+        )
+    ]
+    if not sources:
+        return raw
+    result = dict(
+        partial,
+        cover_cards=sources,
+        rescanned=True,
+        moves=visible_moves(sources, full["piles"], full["trump"], "take"),
+    )
+    result["report"] = report(result)
+    return result
+
+
+def _trump_only(state):
+    """Recheck a crowded fan only if the visible defence would spend a trump."""
+    if (
+        state.get("action") != "take"
+        or state.get("issue") not in ("hand", "spacing")
+        or not state.get("cover_only")
+        or len(state["hand"]) < 8
+    ):
+        return False
+    covers = [
+        (c, m["target"])
+        for m in state["moves"]
+        if m["kind"] == "cover"
+        for c in m["cards"]
+    ]
+    return bool(covers) and all(
+        c[1] == state["trump"] and c[1] != a[1] for c, a in covers
+    )
+
+
+def _before_trump(raw, first, second, trump, expected, discarded):
+    """Verify a cheaper drag without interpreting the rest of the fan as complete."""
+    if trump not in (None, "?", raw["trump"]) or not raw.get("cover_slots"):
+        return raw
+    attacks = [a for a, b in raw["piles"] if not b]
+    board = {c for pair in raw["piles"] for c in pair if c}
+    if not board.isdisjoint(discarded):
+        return raw
+
+    def near(p, q):
+        return (
+            p
+            and q
+            and len(p) == len(q) == 2
+            and all(abs(x - y) <= 16 for x, y in zip(p, q))
+        )
+
+    for read in (first, second):
+        if (
+            not read
+            or any(
+                read.get(k) != raw[k]
+                for k in ("action", "piles", "trump", "stock_empty")
+            )
+            or read.get("uncertain", True)
+            and (
+                not read.get("cover_only")
+                or read.get("issue") not in ("hand", "spacing")
+            )
+            or any(
+                not near(raw["targets"].get(a), read.get("targets", {}).get(a))
+                for a in attacks
+            )
+        ):
+            return raw
+    # A completely missed slot can only be inserted using independent hand
+    # memory and two full reads that agree on all positions.
+    if len(first["hand"]) != len(raw["hand"]) or len(second["hand"]) != len(
+        raw["hand"]
+    ):
+        if (
+            not expected
+            or not _same_read(first, second)
+            or not all(
+                _compatible_read(raw, read, trump, expected, {})
+                for read in (first, second)
+            )
+        ):
+            return raw
+        hand = list(first["hand"])
+        centers = dict(first["centers"])
+        slots = [centers[c] for c in hand]
+    else:
+        hand = list(raw["hand"])
+        centers = dict(raw["centers"])
+        slots = raw["cover_slots"]
+    sources = []
+    for i, old in enumerate(hand):
+        card = first["hand"][i]
+        if (
+            "?" in card
+            or card != second["hand"][i]
+            or not _compatible_card(old, card)
+            or card in discarded
+            or card in board
+            or card in hand[:i] + hand[i + 1 :]
+            or (expected and len(expected) == len(hand) and card not in expected)
+            or not any(
+                a[1] == card[1] and beats(card, a, raw["trump"]) for a in attacks
+            )
+            or not all(
+                card in read.get("cover_cards", read["hand"])
+                and near(slots[i], read["centers"].get(card))
+                for read in (first, second)
+            )
+        ):
+            continue
+        hand[i] = card
+        centers[card] = first["centers"][card]
+        sources.append(card)
+    if not sources:
+        return raw
+    result = dict(
+        raw,
+        hand=hand,
+        centers=centers,
+        cover_cards=sources,
+        rescanned=True,
+        moves=visible_moves(sources, raw["piles"], raw["trump"], "take"),
+    )
+    for key in ("hand_gap", "defence_gaps", "button"):
+        result.pop(key, None)
+    result["report"] = report(result)
+    return result
+
+
+def recover_frame(
+    image,
+    raw,
+    *,
+    trump=None,
+    expected=None,
+    discarded=(),
+    attacks=None,
+    confirmed_pairs=(),
+):
     """Retry a blocked turn locally. These reads still count as ONE frame."""
     geometry = raw.get("attack_check")
-    # Prefer the history of our own attacks. With no history, a partly
-    # visible corner can still be read from pixels of the right colour.
-    if geometry and (
-        attacks or not isinstance(geometry, dict) or not geometry.get("ink")
-    ):
+    # A partial corner still prefers own-play history. An impossible pair
+    # with fully read indices needs two independent filters even after a drop.
+    if geometry and not isinstance(geometry, dict):
+        return raw
+    suit_check = bool(geometry and not geometry.get("ink"))
+    if suit_check and (raw.get("issue") != "board" or not geometry.get("centers")):
+        return raw
+    if geometry and not suit_check and attacks:
         return raw
     if (
         cv is None
@@ -1019,25 +1372,82 @@ def recover_frame(image, raw, *, trump=None, expected=None, discarded=(), attack
         or not raw.get("uncertain")
         or raw.get("action") not in ("lead", "done", "take", "pass", "unknown")
         or not raw.get("hand")
-        or raw.get("issue") == "transition"
-        or raw.get("cover_only")
+        or (raw.get("issue") == "transition" and not raw.get("pair_check"))
+        or (raw.get("cover_only") and not raw.get("cover_slots"))
         or raw.get("throw_suits")
     ):
         return raw
+    pair_check = raw.get("pair_check")
+    if pair_check:
+        pairs = pair_check["piles"]
+        if (
+            raw["action"] != "done"
+            or trump != raw["trump"]
+            or pair_check["pair"] not in confirmed_pairs
+            or not set(confirmed_pairs).issubset(map(tuple, pairs))
+            or not expected
+            or set(raw["hand"]) != set(expected)
+            or not set(raw["hand"]).union(*pairs).isdisjoint(discarded)
+        ):
+            return raw
     # Area averaging can erase a narrow stroke. Read again from the original
     # RGB pixels with two different filters, without another VSPhone request.
     first = read_table(image, interpolation=cv.INTER_LINEAR, ink_margin=8)
+    if pair_check:
+        second = read_table(image, interpolation=cv.INTER_LANCZOS4, ink_margin=12)
+        for read in (first, second):
+            if (
+                not read
+                or read.get("uncertain", True)
+                or read.get("action") != "done"
+                or read.get("hand") != raw["hand"]
+                or read.get("piles") != pairs
+                or read.get("trump") != trump
+                or read.get("stock_empty") != raw["stock_empty"]
+                or read.get("moves")
+                or not read.get("button")
+            ):
+                return raw
+        if not _same_read(first, second):
+            return raw
+        # Do not train memory on the correction or expose swipe coordinates.
+        result = dict(
+            raw,
+            piles=pairs,
+            done_only=second["button"],
+            rechecked_done=True,
+            rescanned=True,
+        )
+        result.pop("pair_check")
+        result["report"] = report(result)
+        return result
+    if raw.get("cover_slots"):
+        second = read_table(image, interpolation=cv.INTER_LANCZOS4, ink_margin=12)
+        return _before_trump(raw, first, second, trump, expected, discarded)
+    if raw.get("lead_check") and first and first.get("lead_check"):
+        second = read_table(image, interpolation=cv.INTER_LANCZOS4, ink_margin=12)
+        return _visible_lead(raw, first, second, trump, discarded)
+    if raw.get("done_check") and first and first.get("done_check"):
+        second = read_table(image, interpolation=cv.INTER_LANCZOS4, ink_margin=12)
+        return _covered_done(raw, first, second, trump, expected, discarded)
+    if raw.get("issue") == "hand" and first and first.get("cover_only"):
+        second = read_table(image, interpolation=cv.INTER_LANCZOS4, ink_margin=12)
+        return _shared_cover(raw, first, second, trump, expected, discarded)
     if not _compatible_read(raw, first, trump, expected, attacks or {}):
         return raw
     visible = set(first["hand"]) | {c for pair in first["piles"] for c in pair if c}
     if not visible.isdisjoint(discarded):
         return raw
     second = read_table(image, interpolation=cv.INTER_LANCZOS4, ink_margin=12)
+    if second and second.get("cover_only"):
+        return _shared_cover(raw, second, first, trump, expected, discarded)
     if not _compatible_read(
         raw, second, trump, expected, attacks or {}
     ) or not _same_read(first, second):
         return raw
     first["rescanned"] = True
+    if suit_check:
+        first["corrected_attack_suit"] = True
     return first
 
 
@@ -1132,7 +1542,10 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
     # Spacing changes substantially if an obscured index is missing.
     spaced = (
         _spacing_ok(hand)
-        or (action in ("take", "wait") and _ten_spacing(hand))
+        or (
+            action in ("take", "wait")
+            and _ten_spacing(hand, retry=action == "take" and interpolation is not None)
+        )
         or _wide_pair(white, hand, footer)
         or (
             _compact_fan(hand)
@@ -1236,8 +1649,8 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         not beats(b, a, trump) for a, b in piles if b and "?" not in a + b
     ):
         # A clear-looking wrong suit used to bypass all partial-board checks.
-        # Vision alone must never replace an attack. A confirmed own play
-        # may explain the overlap later, before any action is exposed.
+        # Keep this observation non-playable until checked against our own
+        # play history or two matching rescans of the impossible pair.
         if can_throw and not unknown:
             fallback = _suspect_cover(cards, piles, trump)
             if fallback:
@@ -1357,6 +1770,86 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
             result["issue"] = "hand"
         else:
             result["issue"] = "spacing"
+    if (
+        action == "done"
+        and transition
+        and 1 <= len(piles) <= 6
+        and len(unknown) == 1
+        and not missing
+        and spaced
+        and fan_ok
+        and trump in tuple(SUITS)
+        and isinstance(stock_empty, bool)
+        and len(known) == len(set(known))
+        and _visible_sources(white, hand, footer) == cards
+    ):
+        check = _obscured_pair(white[:end], board, piles, cards, trump)
+        if check:
+            result["pair_check"] = check
+    if (
+        action == "lead"
+        and not complete
+        and board_ok
+        and not board
+        and not piles
+        and fan_ok
+        and isinstance(stock_empty, bool)
+    ):
+        # These points alone do not enable a move. Require the same visible
+        # source in both local retries, then check it on a fresh capture.
+        visible = _visible_sources(white, hand, footer)
+        sx, sy = image.width / 486, image.height / frame.shape[0]
+        result["lead_check"] = {
+            c: [round((x + 14) * sx), round((y + 53) * sy)]
+            for x, y, c in hand
+            if c in visible
+        }
+    if (
+        action == "take"
+        and not board_ok
+        and spaced
+        and fan_ok
+        and 3 <= len(piles) <= 6
+        and not missing
+        and not unknown
+        and trump in tuple(SUITS)
+        and isinstance(stock_empty, bool)
+        and len(known) == len(set(known))
+        and not cover_only
+        and any(x >= 350 for x, _, _ in board)
+        and _visible_sources(white, hand, footer) == cards
+    ):
+        checked, valid = _piles(white[:end], board, edge_defence=True)
+        singles = [a for a, b in checked if not b]
+        if valid and len(singles) == 1 and len(checked) == len(piles):
+            target = singles[0]
+            sx, sy = image.width / 486, image.height / frame.shape[0]
+            result["edge_check"] = {
+                "piles": checked,
+                "centers": {
+                    c: [round((x + 14) * sx), round((y + 53) * sy)] for x, y, c in hand
+                },
+                "targets": {
+                    c: [round((x + 36) * sx), round((y + 60) * sy)]
+                    for x, y, c in board
+                    if c == target
+                },
+            }
+    if (
+        action == "done"
+        and board_ok
+        and not complete
+        and not missing
+        and isinstance(stock_empty, bool)
+        and _visible_sources(white, hand, footer) == cards
+        and not visible_moves(cards, piles, trump, action)
+    ):
+        # All attacks are legally covered. No swipe or general button
+        # becomes available from this incomplete hand.
+        result["done_check"] = [
+            round(92 * image.width / 486),
+            round((footer + 48) * image.height / frame.shape[0]),
+        ]
     result["report"] = report(result)
     if (
         board_ok
@@ -1382,8 +1875,11 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         action == "pass"
         and not complete
         and fan_ok
-        and trump in tuple(SUITS)
-        and isinstance(stock_empty, bool)
+        and (
+            (trump in tuple(SUITS) and isinstance(stock_empty, bool))
+            # Retain geometry only. A visible stock rules out the endgame.
+            or (trump == "?" and stock_empty is not False)
+        )
         and _pass_candidate(hand, board, piles, board_ok, spaced)
     ):
         # Not a playable position. Only OwnPlays may release this point.
@@ -1408,6 +1904,11 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
             for x, y, c in hand
             if "?" not in c and c != repeated
         }
+        if _trump_only(result):
+            # Slot coordinates are evidence only, never drag an unknown card.
+            result["cover_slots"] = [
+                [round((x + 14) * sx), round((y + 53) * sy)] for x, y, _ in hand
+            ]
         button = [round(92 * sx), round((footer + 48) * sy)]
         if duplicate_check:
             i, (x, y, target) = duplicate_check
@@ -1573,8 +2074,12 @@ def report(result):
         lines.append(
             "Рука видна частично. Для защиты доступны только распознанные карты."
         )
+    elif result.get("lead_cards") and result["uncertain"]:
+        lines.append("Рука видна частично. Для первого хода сверяю видимые карты.")
     elif result.get("pass_only"):
         lines.append("Для паса сверяю оставшиеся карты с предыдущим ходом.")
+    elif result.get("done_only"):
+        lines.append("Все карты на столе побиты. Рука видна частично, сверяю «Бито».")
     elif result["uncertain"]:
         lines.append(read_status(result))
     elif result["action"] == "take" and not result["moves"]:

@@ -261,7 +261,7 @@ class Panel:
                     b("Изменить ник", "edit.nick." + p[1]),
                 ],
             ]
-            if q["guard"] and not q["oid"]:
+            if db.reset_token(q):
                 keys.append([b("Сверил, снять паузу", "reset." + p[1])])
             if not q["online"]:
                 reason = db.removal_block(q)
@@ -581,15 +581,8 @@ class Panel:
                     reason or "Устройство удалено из Трефы. История сохранена.",
                 )
             if dest.startswith("reset."):
-                pid = int(dest.split(".")[1])
-                port = db.ports.get(pid)
-                if port:
-                    port.reset()
-                db.sql(
-                    "UPDATE phones SET guard=0,job='',started=NULL,status='',enabled=0,baseline=NULL,stake=0,opponent='' WHERE id=? AND oid='' AND guard=1",
-                    (pid,),
-                )
-                return self.render("phones")
+                _, pid, token = dest.split(".")
+                return self.render("phones", db.reset_guard(int(pid), token))
             key = dest
             if key not in ("farm", "chat", "delivery"):
                 return self.render("menu")
@@ -678,9 +671,14 @@ class Panel:
             )
             return self.render("phone." + p[1])
         if k == "reset":
+            pid = int(p[1])
+            token = db.reset_token(db.phone(pid))
+            if not token:
+                return self.render("phones", "Телефон занят или задание изменилось.")
             return self.confirm(
-                "Убедитесь, что партия завершена. Телефон будет отключён.",
-                route,
+                "Убедитесь, что партия завершена. Телефон будет отключён. "
+                "Если баланс не подтверждён, данные начатой партии останутся для сверки.",
+                f"reset.{pid}.{token}",
                 "phones",
             )
         if k == "stake":

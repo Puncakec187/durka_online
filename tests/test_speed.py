@@ -38,6 +38,27 @@ class PreviewTests(TestCase):
     def fetch(self, url=URL):
         return vsphone.download(url, channel=self.channel)
 
+    def test_empty_or_truncated_preview_reacquires_without_touch(self):
+        for data in (b"", b"\xff\xd8\xff\xe0\x00\x10JFIF"):
+            controller = vsphone.Controller(Mock(), Mock())
+            session = {
+                "code": "local",
+                "preview": URL,
+                "preview_until": time.time() + 60,
+            }
+            with (
+                patch.object(vsphone, "download", return_value=data),
+                self.assertRaises(vsphone.Temporary),
+            ):
+                controller.frame(session, local=True)
+            self.assertNotIn("preview", session)
+            self.assertNotIn("frame", session)
+            controller.request.assert_not_called()
+        for data in (b"<html>", b"\xff\xd8\xff\xd9"):
+            with self.assertRaises(vsphone.PhoneError) as exc:
+                vsphone.image_info(data)
+            self.assertNotIsInstance(exc.exception, vsphone.Temporary)
+
     def test_two_independent_gets_on_one_proxy_tunnel(self):
         self.proxy.return_value = {"https": "http://localhost:8123"}
         conn = self.start.return_value

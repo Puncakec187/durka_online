@@ -116,7 +116,7 @@ class Port:
         self.players_attempt = None
         self.unplayed = 0
         self.retry_after = 0
-        self.link = phone_link.Link(self._online, self.status)
+        self.link = phone_link.Link(self._online, self.status, self._link_event)
 
     def reset(self):
         if not self.lock.acquire(blocking=False):
@@ -142,7 +142,7 @@ class Port:
             self.players_attempt = None
             self.unplayed = 0
             self.retry_after = 0
-            self.link = phone_link.Link(self._online, self.status)
+            self.link = phone_link.Link(self._online, self.status, self._link_event)
             self.s = {"code": self.code}
         finally:
             self.lock.release()
@@ -265,6 +265,9 @@ class Port:
                     expected=expected if same_deal else None,
                     discarded=self.memory.out if same_deal else (),
                     attacks=self.memory.own.visible_attacks(g) if same_deal else None,
+                    confirmed_pairs=self.memory.own.board.confirmed_pairs(g)
+                    if same_deal and g.get("pair_check")
+                    else (),
                 )
                 if fixed is not g:
                     g = f["game"] = fixed
@@ -355,18 +358,35 @@ class Port:
         delay = self.control.last_action + 2.22 - time.monotonic()
         if delay > 0:
             time.sleep(delay)
+        if active and self.phase == "playing" and len(self.db.refs) > 1:
+            delay = self.db.play_delay()
+            if delay > 0:
+                time.sleep(delay)
+        online = not active or self._online()
+        stale = active and time.monotonic() - self.last > 6
         if active and (
-            not self._online()
-            or time.monotonic() - self.last > 6
+            not online
+            or stale
             or (self.phase == "playing" and not self.link.confirm(f["game"]))
         ):
             if self.phase == "playing":
                 # Not dispatched. Recompute from scratch when the next frame arrives.
                 self.last_move = None
-                self.link.lost()
+                self.link.lost(
+                    reason="нет актуального статуса телефона"
+                    if not online
+                    else "кадр старше 6 с"
+                    if stale
+                    else "стол изменился при сверке"
+                )
                 return
             raise Check("Устаревший кадр · проверьте стол")
         if not point or not self.allowed(kind):
+            # Inventory may have changed between the frame and dispatch checks.
+            if point and active and self.phase == "playing" and not self._online():
+                self.last_move = None
+                self.link.lost(reason="статус изменился перед касанием")
+                return
             raise Check("Управление остановлено")
         if (
             kind == "farm"
@@ -441,8 +461,10 @@ class Port:
                     and point == PROFILE_TAB
                 ):
                     self._retry_profile_later()
-                if self.phase == "playing" and not self.link.interrupted:
-                    self.memory.played(f["game"], point, rejected=done is False)
+                if self.phase == "playing" and done is not None:
+                    self.link.completed()
+                    if not self.link.interrupted:
+                        self.memory.played(f["game"], point, rejected=done is False)
                 return
             if kind in ("farm", "balance"):
                 self._send_setup(data, point)
@@ -549,6 +571,13 @@ class Port:
                 self._setup_retry_at = time.monotonic() + 6
         return True
 
+    def _link_event(self, reason):
+        p = self.db.phone(self.pid)
+        if p and p["key"] == identifier(self.code):
+            self.db.log(
+                f"Телефон {p['display_number']} · VSPhone · {reason} · {self.phase}"
+            )
+
     def status(self, text):
         self.db.sql(
             "UPDATE phones SET status=? WHERE id=? AND guard=0", (text, self.pid)
@@ -617,7 +646,7 @@ class Port:
         self.match = self.last_move = self.net = None
         self.last_move_at = 0
         self.memory = strategy.TableMemory()
-        self.link = phone_link.Link(self._online, self.status)
+        self.link = phone_link.Link(self._online, self.status, self._link_event)
 
     def check_exit_before_deal(self, im, g, p):
         """Do not wait for a hand on a screen that already returned to the lobby."""
@@ -1027,11 +1056,18 @@ class Port:
             kind == "farm"
             and (
                 g.get("cover_only")
+                or (g.get("action") == "lead" and g.get("lead_cards"))
                 or (g.get("action") == "pass" and g.get("pass_only"))
+                or (g.get("action") == "done" and g.get("done_only"))
                 or (g.get("action") in vision.THROW_ACTIONS and g.get("throw_suits"))
             )
         ):
-            if kind == "farm" and g.get("action") == "lead" and not g.get("piles"):
+            if (
+                kind == "farm"
+                and g.get("action") == "lead"
+                and not g.get("piles")
+                and not g.get("lead_check")
+            ):
                 card = table_view.first_visible_card(im)
                 if card and self.last_move != ("first", card):
                     fresh, second, current = self.read()
@@ -1048,6 +1084,7 @@ class Port:
                         current["phase"] == "table"
                         and current.get("action") == "lead"
                         and not current.get("piles")
+                        and not current.get("lead_check")
                         and table_view.first_visible_card(second) == card
                     ):
                         self.last_move = ("first", card)
@@ -1109,7 +1146,7 @@ class Port:
             key = vision.defence_key(g)
         else:
             key = ("lead", tuple(g["hand"]), g.get("trump"))
-        if self.last_move == key and not g.get("replan"):
+        if self.last_move == key and not (g.get("replan") or g.get("settled_turn")):
             # Never repeat a tap or an unverified drag. Keep observing until
             # the position changes or the turn tracker allows a new decision.
             if self._diagnostics and now() - self.last_move_at >= 2:
@@ -1150,12 +1187,17 @@ class Port:
             self.status("Партия · Подкидываю карту")
         elif throwing and g.get("pass_only"):
             self.status("Партия · Пас · рука сверена после хода")
+        elif throwing and g.get("done_only"):
+            self.status("Партия · Бито · все пары подтверждены")
         elif throwing and (g.get("suspect_cover") or fresh.get("suspect_cover")):
             self.status(
                 "Партия · "
                 + table_view.ACTIONS[g["action"]]
                 + " · масть сверена по правилам"
             )
+        elif g["action"] == "lead" and g.get("uncertain") and g.get("lead_cards"):
+            self.saw_hand = True
+            self.status("Первый ход по подтверждённой карте")
         elif g["action"] == "take" and (g.get("cover_only") or fresh.get("cover_only")):
             self.saw_hand = True
             self.status(
@@ -1294,7 +1336,9 @@ class Port:
         # A late task response need not block an independently verified effect.
         if "task" in self.s:
             task = self.s["task"]
-            state = self.link.read(lambda: self.control.task(self.s))
+            state = self.link.read(
+                lambda: self.control.task(self.s), source="статус команды"
+            )
             if state.get("pending"):
                 stage = state.get("stage", "unknown")
                 self.status("Сверяю команду VSPhone · " + self._pending_status(stage))
@@ -1319,11 +1363,20 @@ class Port:
                     return True
                 return False
             uncertain = state.get("uncertain") or state.get("expired")
-            if not state.get("done") and not uncertain:
+            rejected_drag = (
+                state.get("rejected") is True
+                and self._observation is not None
+                and self._observation.kind == "drag"
+            )
+            if not state.get("done") and not uncertain and not rejected_drag:
                 raise Check("VSPhone не выполнил команду · проверьте стол")
+            if self.phase == "playing" and not uncertain:
+                self.link.completed()
             self._task_result = (
                 "срок подтверждения истёк" if uncertain else "команда подтверждена API"
             )
+            if rejected_drag:
+                self._task_result = "перетаскивание отклонено · сверяю стол"
             if uncertain and self.phase == "return_balance" and self.profile_sent:
                 self._retry_profile_later()
         return True
@@ -1458,7 +1511,7 @@ class Port:
                 self.last_move = None
                 self.saw_hand = False
                 self.match = None
-                self.link = phone_link.Link(self._online, self.status)
+                self.link = phone_link.Link(self._online, self.status, self._link_event)
                 self.deadline = 0
                 return
             if self.phase == "await_deal" and phase == "table":

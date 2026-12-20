@@ -255,6 +255,51 @@ class Recovery(TestCase):
         port.control.action.assert_not_called()
         self.assertIsNone(port.last_move)
 
+    def test_lost_poll_then_terminal_ack_allows_one_new_verified_decision(self):
+        port = self.automatic()
+
+        def capture(n):
+            g = {**defence(False), "stock_empty": False}
+            for point in g["centers"].values():
+                point[0] += n
+            return {"frame": n, "game": g}, None, g
+
+        port._capture = Mock(side_effect=[capture(n) for n in range(1, 7)])
+        port.control.task.side_effect = [
+            TimeoutError(),
+            {"pending": False, "done": True},
+            {"pending": False, "done": True},
+        ]
+        port.tick()
+        self.assertTrue(port.link.interrupted)
+        port.tick()
+        self.assertEqual(port.control.action.call_count, 1)
+        port.link.completed_at -= 6
+        port.tick()
+        self.assertEqual(
+            [x.args[1]["frame"] for x in port.control.action.call_args_list], [2, 5]
+        )
+        self.assertNotEqual(
+            *[x.args[1]["x"] for x in port.control.action.call_args_list]
+        )
+        self.assertFalse(port.link.interrupted)
+        port.link.lost()
+        port.link.completed_at -= 6
+        port.tick()
+        self.assertEqual(port.control.action.call_count, 2)
+
+    def test_ambiguous_dispatch_or_changed_hand_never_permits_same_board(self):
+        link = phone_link.Link(lambda: True, Mock())
+        g = {**defence(False), "stock_empty": False}
+        link.remember(g)
+        link.lost()
+        self.assertFalse(link.can_play(g))
+        link.completed()
+        link.completed_at -= 6
+        self.assertFalse(link.can_play({**g, "hand": g["hand"][:-1]}))
+        self.assertTrue(link.can_play(g))
+        self.assertFalse(link.confirm({**g, "stock_empty": True}))
+
     def test_ownership_change_during_recovery_stops_before_another_observation(self):
         port = self.automatic()
         port._capture = Mock(side_effect=TimeoutError())

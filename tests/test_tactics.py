@@ -23,6 +23,39 @@ def attack(hand, card="KD"):
 
 
 class Tactics(TestCase):
+    def test_large_endgame_looks_past_pair_and_respects_card_order(self):
+        hand = ["JH", "7S", "9C", "9D", "JC", "7C"]
+        other = ["8H", "AH", "QH", "KC", "6D", "TS", "8D"]
+        out = strategy.PACK.difference(hand, other)
+        self.assertEqual(strategy._late_scores(hand, other, "H", hand), {})
+        scores = strategy._continuations(hand, other, "H", hand)
+        self.assertEqual(set(scores), set(hand))
+        self.assertEqual(scores["7S"], 100)
+        self.assertLess(scores["9D"], 0)
+        self.assertEqual(
+            scores, strategy._continuations(hand, other[::-1], "H", hand[::-1])
+        )
+        choice = strategy.plan(hand, "H", True, out)
+        self.assertEqual(scores[choice], 100)
+        self.assertEqual(
+            strategy.plan(hand, "H", None, out), strategy.opening(hand, "H", None, out)
+        )
+
+    def test_final_card_win_draw_and_pickup_are_distinct(self):
+        evaluate = strategy._continuations
+        self.assertEqual(evaluate(["7C"], ["8C"], "H", ["7C"]), {"7C": 0})
+        self.assertEqual(evaluate(["7C"], ["6C"], "H", ["7C"]), {"7C": 100})
+        self.assertEqual(
+            evaluate(["7C"], ["8C"], "H", ["7C"], ("7S",), taking=True, room=1),
+            {"7C": 100},
+        )
+
+    def test_search_skips_incomplete_history_with_too_many_candidates(self):
+        cards = sorted(strategy.PACK)
+        self.assertEqual(
+            strategy._continuations(cards[:6], cards[6:], "H", cards[:6]), {}
+        )
+
     def test_keep_trump_only_on_confirmed_high_attack(self):
         hand = ["AC", "7H", "8D", "9S", "TD", "6H"]
         g = attack(hand)

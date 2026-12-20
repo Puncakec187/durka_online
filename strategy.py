@@ -225,6 +225,32 @@ class TableMemory:
         if not rejected:
             self.hand.played(state, point)
 
+    def _endgame_pass(self, state, epoch):
+        """A missing suit icon cannot undo an empty stock in this same trick."""
+        drag = self.own.pending
+        if (
+            not state.get("pass_check")
+            or state.get("action") != "pass"
+            or state.get("issue") != "trump"
+            or state.get("stock_empty") is not None
+            or self.epoch != epoch
+            or self.trump not in tuple(SUITS)
+            or not drag
+            or not drag.verified
+            or drag.action != "done"
+            or drag.empty is not True
+            or self.hand.expected != set(state["hand"])
+            or self.hand.expected != self.hand.confirmed
+        ):
+            return
+        # Reuse the normal Pass checks on a copy. Nothing is learned from a
+        # partial frame, and the next capture must independently agree.
+        probe = dict(state, trump=self.trump, stock_empty=True)
+        self.own.observe(probe, discarded=self.out)
+        if probe.get("pass_only"):
+            state["pass_only"] = state.pop("pass_check")
+            state.update(trump=self.trump, stock_empty=True)
+
     def observe(self, state, *, epoch=0):
         if state.get("phase") != "table" or state.get("action") == "ready":
             self.__init__()
@@ -233,6 +259,8 @@ class TableMemory:
         if trump not in tuple(SUITS):
             if state.get("piles") == [] or state.get("action") == "lead":
                 self.own = OwnPlays()
+            elif trump == "?":
+                self._endgame_pass(state, epoch)
             return
         if self.trump != trump:
             self.__init__()
@@ -253,7 +281,7 @@ class TableMemory:
             attack = tuple(tuple(pair) for pair in state["piles"])
             if (
                 state.get("cover_only")
-                and len(state.get("hand", ())) >= 10
+                and len(state.get("hand", ())) >= 8
                 and attack != self.last_attack
                 and not state.get("restored_sources")
             ):
@@ -361,13 +389,26 @@ def throw_in(options, hand, trump, empty, taking, *, piles=(), discarded=()):
     table = tuple(c for pair in piles for c in pair if c)
     if empty is True and discarded and table:
         them = PACK.difference(discarded, hand, table)
-        if 1 <= len(them) <= 8:
+        if 1 <= len(them) <= 12:
             free = min(6 - len(piles), len(them) - sum(b is None for a, b in piles))
             if free <= 0:
                 return None
             scores = _late_scores(
                 hand, them, trump, [*options, None], table, free, taking
             )
+            if not scores and not (taking and card[1] == trump and len(hand) > 1):
+                scores = (
+                    _continuations(
+                        hand,
+                        them,
+                        trump,
+                        [*options, None],
+                        table,
+                        taking=taking,
+                        room=free,
+                    )
+                    or scores
+                )
             if scores:
                 # When a pickup is inevitable, don't give away a master trump
                 # unless the extra card improves the result or goes out.
@@ -386,6 +427,114 @@ def throw_in(options, hand, trump, empty, taking, *, piles=(), discarded=()):
 
 class _SearchLimit(Exception):
     pass
+
+
+def _continuations(
+    hand, unseen, trump, choices, table=(), *, defending=False, taking=False, room=None
+):
+    """Compare moves under a low-card reply model when full minimax cannot decide.
+
+    Both hand estimates use only public information. Always finish all choices
+    to the same depth. A won line under this model is not a guaranteed win.
+    """
+    if len(hand) + len(unseen) > 20:
+        return {}
+    us, them, board = map(frozenset, (hand, unseen, table))
+    cost = {c: RANKS.index(c[0]) + 12 * (c[1] == trump) for c in us | them | board}
+    budget = 1200
+
+    def value(a, b):
+        if not a or not b:
+            return 100 * (int(not a) - int(not b))
+        edge = sum(cost[c] - 13 for c in a) - sum(cost[c] - 13 for c in b)
+        return max(-90, min(90, edge))
+
+    @cache
+    def play(a, b, laid, slots, took, ours, depth):
+        nonlocal budget
+        budget -= 1
+        if budget < 0:
+            raise _SearchLimit
+        if not laid and (not a or not b or not depth):
+            return value(a, b)
+        ranks = {c[0] for c in laid}
+        available = (
+            sorted(
+                (c for c in a if not laid or c[0] in ranks), key=lambda c: (cost[c], c)
+            )
+            if slots > 0
+            else []
+        )
+        if not ours:
+            return place(
+                a,
+                b,
+                laid,
+                slots,
+                took,
+                ours,
+                depth,
+                available[0] if available else None,
+            )
+        if laid:
+            available.append(None)
+        best = -101
+        for card in available:
+            best = max(best, place(a, b, laid, slots, took, ours, depth, card))
+            if best == 100:
+                break
+        return best
+
+    def place(a, b, laid, slots, took, ours, depth, c):
+        if c is None:
+            if took:
+                return play(
+                    a,
+                    b | laid,
+                    frozenset(),
+                    min(6, len(b | laid)),
+                    False,
+                    ours,
+                    depth - 1,
+                )
+            return -play(b, a, frozenset(), min(6, len(a)), False, not ours, depth - 1)
+        replies = (
+            [] if took else sorted((d for d in b if beats(d, c, trump)), key=cost.get)
+        )
+        if not replies:
+            return play(a - {c}, b, laid | {c}, slots - 1, True, ours, depth)
+        worst = 101
+        for d in replies:
+            worst = min(
+                worst,
+                play(a - {c}, b - {d}, laid | {c, d}, slots - 1, False, ours, depth),
+            )
+            if ours or worst == -100:
+                break
+        return worst
+
+    try:
+        for depth in (6, 2, 1):
+            try:
+                if defending:
+                    slots = min(6 - (len(table) + 1) // 2, len(us) - 1)
+                    return {
+                        c: -play(
+                            them, us - {c}, board | {c}, slots, False, False, depth
+                        )
+                        for c in choices
+                    }
+                slots = room if room is not None else min(6, len(them))
+                return {
+                    c: place(us, them, board, slots, taking, True, depth, c)
+                    for c in choices
+                }
+            except _SearchLimit:
+                budget = 300
+                play.cache_clear()
+        return {}
+    finally:
+        play.cache_clear()
 
 
 def _late_scores(
@@ -553,11 +702,18 @@ def plan(hand, trump, empty, discarded, *, defending=(), options=None, known=())
         PACK.difference(discarded, hand, defending),
         key=lambda c: (c[1] == trump, SUITS.index(c[1]), RANKS.index(c[0])),
     )
-    if not 1 <= len(unknown) <= 8 or len(hand) > 9:
+    if not 1 <= len(unknown) <= 12 or len(hand) > 12:
         return default
 
     exact = _late_scores(
         hand, unknown, trump, options, defending, defending=bool(defending)
+    )
+    estimate = (
+        {}
+        if exact and max(exact.values()) > 0
+        else _continuations(
+            hand, unknown, trump, options, defending, defending=bool(defending)
+        )
     )
 
     def forecast(c):
@@ -575,6 +731,7 @@ def plan(hand, trump, empty, discarded, *, defending=(), options=None, known=())
             exact.get(c, 0),
             -threats,
             not defending or c[1] != trump,
+            estimate.get(c, 0),
             forecast(c),
             c == default,
             c[1] != trump,

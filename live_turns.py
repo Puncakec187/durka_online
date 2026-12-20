@@ -520,11 +520,17 @@ def confirm_lead(state, action, fresh):
         or state.get("hand") != fresh.get("hand")
         or state.get("piles")
         or fresh.get("piles")
-        or state.get("uncertain", True)
-        or fresh.get("uncertain", True)
         or not _consistent_hand(state, fresh)
         or state.get("trump") != fresh.get("trump")
         or state.get("stock_empty") != fresh.get("stock_empty")
+    ):
+        return None
+    if (state.get("uncertain", True) or fresh.get("uncertain", True)) and (
+        not state.get("uncertain")
+        or not fresh.get("uncertain")
+        or not state.get("lead_cards")
+        or not fresh.get("lead_cards")
+        or turn(state) != action
     ):
         return None
     current = turn(fresh)
@@ -552,6 +558,12 @@ def confirm_throw(state, action, fresh):
         or fresh.get("stock_empty") != state.get("stock_empty")
     ):
         return None
+    if (state.get("corrected_attack_suit") or fresh.get("corrected_attack_suit")) and (
+        state.get("uncertain", True)
+        or fresh.get("uncertain", True)
+        or state.get("piles") != fresh.get("piles")
+    ):
+        return None
     current = turn(fresh)
     if (
         not current
@@ -560,10 +572,23 @@ def confirm_throw(state, action, fresh):
         or any(abs(a - b) > 16 for a, b in zip(action, current))
     ):
         return None
-    if state.get("pass_only") or fresh.get("pass_only"):
+    button_only = "pass_only" if state["action"] == "pass" else "done_only"
+    if state.get(button_only) or fresh.get(button_only):
+        # An interior mark can disappear on the next capture. A full, clear
+        # reading with no moves may confirm this pair, never a cropped hand.
+        pair_confirmed = state["action"] == "done" and all(
+            not g.get("moves")
+            and (
+                not g.get("uncertain", True)
+                or (g.get("rechecked_done") and g.get("done_only"))
+            )
+            for g in (state, fresh)
+        )
         if (
-            not state.get("pass_only")
-            or not fresh.get("pass_only")
+            (
+                not pair_confirmed
+                and not (state.get(button_only) and fresh.get(button_only))
+            )
             or len(action) != 2
             or turn(state) != action
             or state["hand"] != fresh["hand"]
@@ -582,6 +607,11 @@ def confirm_defence(state, action, fresh):
     if not _consistent_hand(state, fresh):
         return None
     partial = state.get("cover_only") or fresh.get("cover_only")
+    if (state.get("edge_defence") or fresh.get("edge_defence")) and (
+        state.get("hand") != fresh.get("hand")
+        or state.get("edge_defence") != fresh.get("edge_defence")
+    ):
+        return None
     if (state.get("duplicate_hand") or fresh.get("duplicate_hand")) and (
         state.get("duplicate_hand") != fresh.get("duplicate_hand")
         or state.get("hand") != fresh.get("hand")
@@ -727,6 +757,31 @@ def _partial_cover(state):
     return (*start, *end)
 
 
+def _partial_lead(state):
+    """An empty table permits a known card without guessing the other faces."""
+    cards = state.get("lead_cards")
+    hand = state.get("hand") or []
+    centers = state.get("centers", {})
+    trump = state.get("trump")
+    if (
+        not cards
+        or state.get("piles") != []
+        or state.get("issue") not in ("hand", "spacing")
+        or trump not in tuple(SUITS)
+        or not isinstance(state.get("stock_empty"), bool)
+        or any(
+            not _valid_card(c)
+            or hand.count(c) != 1
+            or not centers.get(c)
+            or centers[c] != state.get("lead_check", {}).get(c)
+            for c in cards
+        )
+    ):
+        return None
+    card = strategy.opening(cards, trump, state["stock_empty"])
+    return (*centers[card], 540, 960)
+
+
 def turn(state):
     if state.get("phase") != "table" or state.get("action") in (
         None,
@@ -737,8 +792,12 @@ def turn(state):
         return None
 
     if state.get("uncertain", True):
+        if state.get("action") == "lead":
+            return _partial_lead(state)
         if state.get("action") == "pass" and state.get("pass_only"):
             return tuple(state["pass_only"])
+        if state.get("action") == "done" and state.get("done_only"):
+            return tuple(state["done_only"])
         if state.get("action") in THROW_ACTIONS:
             return _partial_throw(state)
         return _partial_cover(state)

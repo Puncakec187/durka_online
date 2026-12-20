@@ -81,6 +81,8 @@ def expiry(row):
 
 
 def image_info(data):
+    if not data:
+        raise Temporary("Получен пустой кадр.")
     kind = None
     if data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR" and len(data) >= 24:
         width, height = struct.unpack_from(">II", data, 16)
@@ -101,6 +103,8 @@ def image_info(data):
                 break
             offset += 2 + length
         if not kind:
+            if not data.endswith(b"\xff\xd9"):
+                raise Temporary("Получен неполный JPEG.")
             raise PhoneError("Не удалось прочитать размер кадра.")
     else:
         raise PhoneError("VSPhone не прислал изображение экрана.")
@@ -406,6 +410,8 @@ class Controller:
         s.pop("frame")
         self.last_action = time.monotonic()
         result = self.request(method, params)
+        if result is None or result == [] or result == {}:
+            raise Temporary("Нет подтверждения от VSPhone. Сверьте экран.")
         if isinstance(result, dict):
             result = [result]
         if not isinstance(result, list) or not result:
@@ -432,6 +438,8 @@ class Controller:
             del s["task"]
             return {"pending": False, "done": False, "uncertain": True, "message": "Нет подтверждения. Сверьте экран."}
         rows = self.request("padTaskDetail", {"taskIds": sorted(tasks)})
+        if rows is None:
+            raise Temporary("Нет ответа о состоянии команды.")
         if not isinstance(rows, list) or any(row.get("padCode") != s["code"] for row in rows):
             raise PhoneError("Не удалось подтвердить выбранный телефон.")
         statuses = {str(r.get("taskId")): str(r.get("taskStatus")) for r in rows}

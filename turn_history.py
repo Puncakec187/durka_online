@@ -74,6 +74,8 @@ class BoardMemory:
             self.__init__()
         if role:
             self.role = role
+        if state.get("edge_check"):
+            self._edge_defence(state, drag, discarded)
         geometry = state.pop("board_check", None)
         if geometry and state.get("uncertain") and role:
             self._restore(state, geometry, drag, discarded)
@@ -114,6 +116,66 @@ class BoardMemory:
         self.covered = covered
         self.hand = tuple(state["hand"])
         self.empty = state.get("stock_empty")
+
+    def confirmed_pairs(self, state):
+        """Only directly confirmed pairs in the same attacking bout."""
+        if self.role != "attack" or self.empty != state.get("stock_empty"):
+            return set()
+        return {
+            (a, b) for a, b in self.layout.items() if b and {a, b} <= self.confirmed
+        }
+
+    def _edge_defence(self, state, drag, discarded):
+        """A single new attack next to clipped but previously verified pairs."""
+        check = state.pop("edge_check")
+        piles = check["piles"]
+        hand = tuple(state["hand"])
+        previous = {a: b for a, b in piles if b}
+        targets = [a for a, b in piles if not b]
+        if (
+            state["action"] != "take"
+            or not state.get("uncertain")
+            or hand != self.hand
+            or len(previous) < 2
+            or previous != self.layout
+            or len(targets) != 1
+            or set(targets) != set(check["targets"])
+            or not _clean({**state, "piles": piles, "uncertain": False})
+            or any(
+                not b or not beats(b, a, state["trump"]) for a, b in previous.items()
+            )
+        ):
+            return
+        old = {*previous, *previous.values()}
+        if not old.union(targets, hand).isdisjoint(discarded) or targets[0][0] not in {
+            c[0] for c in old
+        }:
+            return
+        # The last cover can have exactly one clean sighting before the
+        # opponent throws in. It must match our verified outgoing gesture.
+        proven = self.confirmed.copy()
+        if (
+            drag
+            and drag.verified
+            and not drag.rejected
+            and drag.card in self.seen
+            and previous.get(drag.target) == drag.card
+            and tuple(c for c in drag.hand if c != drag.card) == hand
+        ):
+            proven.add(drag.card)
+        if not old <= proven:
+            return
+        moves = visible_moves(hand, piles, state["trump"], "take")
+        if any(m["kind"] == "cover" for m in moves):
+            state.update(
+                piles=piles,
+                centers=check["centers"],
+                targets=check["targets"],
+                moves=moves,
+                cover_only=True,
+                cover_cards=list(hand),
+                edge_defence=True,
+            )
 
     def _extends(self, current, covered):
         return self.covered <= covered and all(
@@ -501,12 +563,35 @@ class OwnPlays:
             return drag.card
         return None
 
+    def _pending_throw_layout(self, hand, piles, state):
+        """A throw can be covered before its suit is visible in any frame."""
+        drag = self.pending
+        if (
+            not drag
+            or drag.target
+            or drag.action not in ("done", "pass")
+            or not drag.piles
+            or state.get("issue") != "board"
+            or len(piles) != len(drag.piles) + 1
+            or not self._after_drag(hand, state)
+        ):
+            return ()
+        # Only the new attack may be partial. Keep all previous pairs in order.
+        for i, (seen, cover) in enumerate(piles):
+            if (
+                seen == drag.card[0] + "?"
+                and cover
+                and "?" not in cover
+                and piles[:i] + piles[i + 1 :] == drag.piles
+            ):
+                return (*drag.piles[:i], (drag.card, None), *drag.piles[i:])
+        return ()
+
     def _restore_attack(self, state, discarded, opening):
         """Recover an obscured own attack after checking all other visible cards."""
         geometry = state.get("attack_check")
         if (
             not geometry
-            or not (self.attacks or opening)
             or not state.get("uncertain")
             or state.get("action") not in ("done", "pass")
             or state.get("restored_card")
@@ -514,7 +599,10 @@ class OwnPlays:
             return
         hand = tuple(state["hand"])
         piles = tuple(map(tuple, state["piles"]))
-        layout = ((opening, None),) if opening else self._aligned(hand, piles)
+        pending = self._pending_throw_layout(hand, piles, state)
+        layout = (
+            ((opening, None),) if opening else pending or self._aligned(hand, piles)
+        )
         if not layout or set(geometry["centers"]) != set(hand):
             return
         trump = state["trump"]
@@ -545,7 +633,10 @@ class OwnPlays:
             and old[1] in geometry.get("ink", SUITS)
         )
         if (
-            (not opening and (old not in self.attacks or old not in self.confirmed))
+            (
+                not (opening or pending)
+                and (old not in self.attacks or old not in self.confirmed)
+            )
             or not (wrong_suit or duplicate or partial)
             or previous not in (None, cover)
             or not beats(cover, old, trump)
@@ -575,6 +666,8 @@ class OwnPlays:
         if opening:
             self.pending.alternate = seen
         state.pop("attack_check")
+        if pending:
+            state.pop("issue", None)
         state.update(
             piles=fixed,
             own_card=old,
