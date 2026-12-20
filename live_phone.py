@@ -15,6 +15,7 @@ import stall_diagnostics
 import strategy
 import table_view
 import vsphone
+from cards import beats
 from live import clear_unplayed, identifier, norm, now
 
 BALANCE_INTERVAL = 60
@@ -40,6 +41,121 @@ def _counters(view):
     if all(type(v) is int and v >= 0 for v in values):
         return values
     return None
+
+
+def stalled_turn(image, raw, context):
+    """Retry a blocked farm decision. Never promote a guess into game memory."""
+    action = raw.get("action")
+    trump = raw.get("trump")
+    piles = raw.get("piles")
+    hand = raw.get("hand")
+    if (
+        not context.get("stalled")
+        or image is None
+        or table_view.cv is None
+        or not raw.get("uncertain")
+        or raw.get("phase") != "table"
+        or raw.get("issue") not in ("hand", "spacing", "duplicate", "board")
+        or action not in ("take", "done", "pass")
+        or not piles
+        or not hand
+        or raw.get("moves")
+        or not isinstance(raw.get("stock_empty"), bool)
+        or trump not in tuple("CDHS")
+        or context.get("trump") != trump
+        or any(
+            raw.get(k)
+            for k in (
+                "cover_only",
+                "throw_suits",
+                "take_only",
+                "done_only",
+                "pass_only",
+                "rejected_card",
+                "replan",
+                "check_trump",
+                "failed_covers",
+            )
+        )
+    ):
+        return raw
+    expected = context.get("expected")
+    out = set(context.get("discarded") or ())
+    visible = {c for c in hand if c in strategy.PACK}
+
+    # The only board index we can replace is inside an impossible
+    # covered pair. Never change a live attack or its position.
+    def compatible(board):
+        if len(board) != len(piles):
+            return False
+        changes = 0
+        for (a, b), (x, y) in zip(piles, board):
+            if (a, b) == (x, y):
+                continue
+            if not b or not y or (a != x and b != y):
+                return False
+            if (
+                a in strategy.PACK
+                and b in strategy.PACK
+                and beats(b, a, trump)
+                and {a, b}.isdisjoint(out | visible)
+            ):
+                return False
+            changes += 1
+        return changes <= 1
+
+    for mode, margin in (
+        (table_view.cv.INTER_AREA, 24),
+        (table_view.cv.INTER_CUBIC, 8),
+        (table_view.cv.INTER_LANCZOS4, 12),
+    ):
+        alt = table_view.read_table(image, interpolation=mode, ink_margin=margin)
+        if (
+            not alt
+            or alt.get("uncertain", True)
+            or any(
+                alt.get(k) != raw.get(k)
+                for k in ("phase", "action", "stock_empty", "trump")
+            )
+        ):
+            continue
+        cards = alt["hand"]
+        if cards != hand and not (
+            expected and set(cards) == set(expected) and visible.issubset(cards)
+        ):
+            continue
+        board = alt["piles"]
+        if not compatible(board) or not out.isdisjoint(set(cards).union(*board)):
+            continue
+        if not expected or not set(expected).issubset(cards):
+            continue
+        # Normal move checks, including independent confirmation on a
+        # fresh capture, still apply. Do not mix coordinates from frames.
+        if action in ("done", "pass"):
+            alt["attack_limit"] = raw.get("attack_limit", 6 if out else 5)
+        alt["discarded"] = tuple(sorted(out))
+        alt["rescanned"] = True
+        if vision.turn(alt):
+            return alt
+
+    # The attack may legally end even with one occluded card. Only use
+    # the measured Done button, never assume a swipe source or destination.
+    button = (raw.get("fan_check") or {}).get("button")
+    if (
+        action == "done"
+        and button
+        and raw.get("issue") == "hand"
+        and len(visible) == len(hand) - 1
+        and any("?" in c for c in hand)
+        and expected
+        and set(expected) == visible
+        and all(
+            a in strategy.PACK and b in strategy.PACK and beats(b, a, trump)
+            for a, b in piles
+        )
+    ):
+        return dict(raw, done_only=button)
+    return raw
 
 
 class Check(Exception):
@@ -321,6 +437,14 @@ class Port:
                         g = f["game"] = fixed
         if self.phase == "playing":
             self.memory.observe(g, epoch=self.link.epoch)
+            if (
+                context
+                and context["stalled"]
+                and g.get("uncertain")
+                and not self.link.interrupted
+                and not self.memory.own.pending
+            ):
+                g = f["game"] = stalled_turn(im, g, context)
             self._check_stalled_defence(g)
             if self._diagnostics:
                 active = self.db.phone(self.pid)
