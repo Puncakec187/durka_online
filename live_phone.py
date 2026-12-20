@@ -90,6 +90,7 @@ class Port:
     _setup_wait = None
     _setup_retry_at = 0
     _check_create_at = None
+    _skipped_opponent = False
     _inventory_retry = 0.0
 
     def __init__(self, db, pid, code):
@@ -143,6 +144,7 @@ class Port:
             self.slider_attempt = None
             self.players_attempt = None
             self.unplayed = 0
+            self._skipped_opponent = False
             self.retry_after = 0
             self.link = phone_link.Link(self._online, self.status, self._link_event)
             self.s = {"code": self.code}
@@ -246,7 +248,13 @@ class Port:
                 balance_due(p)
                 or p["phase"] != "profile"
                 or self.phase
-                in ("return_balance", "verify_deal", "farm_waiting", "await_deal")
+                in (
+                    "return_balance",
+                    "verify_deal",
+                    "farm_waiting",
+                    "await_deal",
+                    "skip_opponent",
+                )
                 or counters != (p["balance"], p["coins"])
             ):
                 # Do not publish a transient OCR value to the allocator or
@@ -475,10 +483,22 @@ class Port:
                 raise Check("Фарм остановлен до готовности · проверьте стол")
         if time.monotonic() - self.last > 6:
             raise Check("Устаревший кадр")
-        if point == BACK and not (
-            kind == "farm" and self.phase == "return_balance" and self.saw_hand
-        ):
-            raise Check("Выход доступен только после окончания партии")
+        if point == BACK:
+            game = f.get("game") or {}
+            skipping = (
+                self.phase == "skip_opponent"
+                and self._skipped_opponent
+                and not self.saw_hand
+                and self.db.config()["farm"]
+                and game.get("phase") == "table"
+                and game.get("action") == "ready"
+                and not game.get("hand")
+                and not game.get("piles")
+            )
+            if kind != "farm" or not (
+                skipping or self.phase == "return_balance" and self.saw_hand
+            ):
+                raise Check("Выход доступен только после окончания партии")
         if isinstance(point, str) and point != BACK:
             if kind != "delivery" or not re.fullmatch(r"[0-9]{2,8}", point):
                 raise Check("Проверьте код комнаты")
@@ -578,6 +598,7 @@ class Port:
         if self._setup_wait or p["oid"] or p["job"] not in ("", "farm"):
             raise Check("Изменилось задание при настройке стола")
         label = {
+            (BACK,): "выход до раздачи",
             SETUP_TAB: "настройки стола",
             PROFILE_TAB: "профиль",
             TWO_PLAYERS: "число игроков",
@@ -714,9 +735,13 @@ class Port:
             if p["guard"] or p["oid"] or db.halt:
                 raise Check("Сверка остановлена")
             running = db.config()["farm"]
-            self.unplayed = self.unplayed + 1 if running else 0
+            self.unplayed = (
+                self.unplayed + 1 if running and not self._skipped_opponent else 0
+            )
             hold = self.unplayed >= 2
             status = "Стол закрыт до раздачи · баланс не изменился"
+            if self._skipped_opponent:
+                status = "Соперник пропущен · баланс не изменился"
             if hold:
                 status = "Два стола закрылись до раздачи · проверьте телефон"
             elif running:
@@ -725,6 +750,7 @@ class Port:
                 raise Check("Состояние телефона изменилось во время сверки")
             db.log(f"Телефон {p['display_number']} · {p['suffix']} · {status}", hold)
         self.retry_after = now() + 5 if running and not hold else 0
+        self._skipped_opponent = False
         self.phase = ""
         self._check_create_at = None
         self._profile_retry = 0
@@ -902,6 +928,7 @@ class Port:
                     (stake, now(), f"Создаю открытый стол · {stake} кр.", self.pid),
                 )
                 self.phase = "farm_waiting"
+                self._skipped_opponent = False
                 self._check_create_at = None
                 # Bound to this single Create, after two identical setup reads.
                 self.created_stake = stake
@@ -1015,7 +1042,15 @@ class Port:
                 ):
                     return
                 retry = True
-        if replacement or not name:
+        excluded = bool(
+            name and db.one("SELECT 1 FROM blocks WHERE norm=?", (norm(name),))
+        )
+        if excluded:
+            self.deadline = now() + 120
+            self.status("Соперник в исключениях · пропускаю")
+            if not verified_button or self.saw_hand or self.link.interrupted:
+                return
+        if replacement or not name or excluded:
             # An unstable nickname or badge must not prevent a verified
             # replacement from starting. Exclusion lists require exact names.
             blocked = db.one("SELECT 1 FROM blocks LIMIT 1")
@@ -1039,13 +1074,27 @@ class Port:
                 or not self.allowed("farm")
             ):
                 return
+            skip = False
             if db.one("SELECT 1 FROM blocks LIMIT 1"):
                 if not name:
                     self.status("Свой стол · сверяю ник с исключениями")
                     return
                 if db.one("SELECT 1 FROM blocks WHERE norm=?", (norm(name),)):
-                    raise Check("Соперник в исключениях · покиньте стол")
-            if replacement:
+                    if not excluded or not db.config()["farm"]:
+                        return
+                    # Two matching pre-deal frames. Only leave once, then
+                    # reconcile the original reservation in the profile.
+                    self._skipped_opponent = skip = True
+                    self.phase = "skip_opponent"
+                    self.deadline = now() + 60
+                    self._check_create_at = None
+                elif excluded:
+                    return
+            if skip:
+                db.log(
+                    f"Телефон {p['display_number']} · пропуск соперника из исключений"
+                )
+            elif replacement:
                 db.sql("UPDATE phones SET opponent=? WHERE id=?", (name, self.pid))
                 self.match = None
             else:
@@ -1059,6 +1108,9 @@ class Port:
             self.rival_ready = rival
             self.ready_retry = retry
             self.ready_at = 0
+        if skip:
+            self.act(f, BACK, "farm")
+            return
         if self.act(f, READY, "farm") is False:
             # Only a local preflight failure returns False. An ambiguous API
             # response retains the reservation and is never sent a second time.
@@ -1586,10 +1638,18 @@ class Port:
             kind == "farm"
             and p["job"] == "farm"
             and not self.saw_hand
-            and self.phase in ("farm_waiting", "await_deal", "playing", "verify_deal")
+            and self.phase
+            in ("farm_waiting", "await_deal", "playing", "verify_deal", "skip_opponent")
             and self.check_exit_before_deal(im, g, p)
         ):
             return
+        if self.phase == "skip_opponent":
+            if p["started"] and phase == "table" and g.get("hand"):
+                # The previous Ready may have raced a seat change.
+                self._skipped_opponent = False
+                self.phase = "await_deal"
+            else:
+                return
         if self.phase == "farm_waiting" or (
             self.phase == "await_deal"
             and kind == "farm"
@@ -1850,7 +1910,11 @@ def _poll_phone(db, stop, pid, code, port):
                     phone_setup.tick(port)
                 stop.wait(2.4)
                 continue
-            if not p["enabled"] and not p["job"] and p["status"] == phone_setup.CANCELLED:
+            if (
+                not p["enabled"]
+                and not p["job"]
+                and p["status"] == phone_setup.CANCELLED
+            ):
                 stop.wait(3)
                 continue
             cfg = db.config()

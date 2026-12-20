@@ -365,11 +365,57 @@ class FarmCreate(TestCase):
         self.db.block("fOx", "ты")
         self.tick(setup(), setup())
         self.tick(ready(name=""))
-        with self.assertRaises(lp.Check):
-            self.tick(ready())
+        self.tick(ready())
+        self.tick(ready())
+        self.assertFalse(self.db.phone(1)["guard"])
         with self.assertRaises(lp.Check):
             self.tick(ready(n=250, name="Other"))
         self.assertEqual(self.taps(), [lp.CREATE_TABLE])
+
+    def test_skip_repeated_exclusions_without_guard_or_fake_games(self):
+        self.db.block("fox", "ты")
+        for _ in range(2):
+            self.port.retry_after = 0
+            self.tick(setup(), setup())
+            im, g = ready()
+            im.paste("red", (60, 2060, 300, 2140))
+            self.tick((im, g))
+            self.assertEqual(self.taps()[-1], lp.CREATE_TABLE)
+            self.tick((im, g))
+            self.tick((im, g))
+            self.assertEqual(self.taps()[-1], lp.BACK)
+            self.tick(lobby(), lobby())
+            self.tick(profile(), profile())
+            p = self.db.phone(1)
+            self.assertFalse(p["guard"] or p["job"] or p["started"])
+            self.assertTrue(p["enabled"] and self.db.config()["farm"])
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE, lp.BACK, lp.PROFILE_TAB] * 2)
+        self.assertFalse(self.db.one("SELECT 1 FROM games"))
+        self.port.retry_after = 0
+        self.tick(setup(), setup())
+        self.tick(ready(name="Other"))
+        self.assertEqual(self.taps()[-1], lp.READY)
+
+    def test_excluded_player_leaves_before_second_frame(self):
+        self.db.block("Fox", "ты")
+        self.tick(setup(), setup())
+        im, g = ready()
+        im.paste("red", (60, 2060, 300, 2140))
+        self.tick((im, g))
+        self.tick(ready(name="Other"))
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE, lp.READY])
+
+    def test_excluded_replacement_still_requires_unchanged_balance(self):
+        self.db.block("Fox", "ты")
+        self.tick(setup(), setup())
+        self.tick(ready(name="Other"))
+        im, g = ready()
+        im.paste("red", (60, 2060, 300, 2140))
+        self.tick((im, g))
+        self.tick((im, g))
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE, lp.READY, lp.BACK])
+        with self.assertRaises(lp.Check):
+            self.tick(profile(4583), profile(4583))
 
     def test_temporary_preview_loss_before_deal_keeps_same_table(self):
         self.tick(setup(), setup())
