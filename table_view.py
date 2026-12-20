@@ -1,8 +1,8 @@
 """Read the portrait table from pixels only. No account data, taps or strategy."""
 
-from itertools import pairwise
+from itertools import groupby, pairwise
 
-from cards import SUITS, beats, cover_suits, visible_moves
+from cards import RANKS, SUITS, beats, cover_suits, visible_moves
 
 try:
     import cv2 as cv
@@ -101,7 +101,7 @@ def _ten_neighbour(labels, part, neighbour, scale):
     return len(holes) == 1 and holes[0][4] >= 0.65 * height
 
 
-def _symbols(mask, hand):
+def _symbols(mask, hand, *, isolated=False):
     labels, parts = _parts(mask)
     scale = 2 if hand else 1
     # VSPhone draws a 40–44 px corner on a 150 px high table card. The
@@ -116,7 +116,7 @@ def _symbols(mask, hand):
         p
         for p in parts
         if 13 * scale <= p[4] <= (46 if hand else 27)
-        and 14 * scale <= p[3] <= (46 if hand else 27)
+        and (20 if isolated else 14 * scale) <= p[3] <= (46 if hand else 27)
     ]
     seen = set()
     for part in sorted(marks, key=lambda p: p[1]):
@@ -401,10 +401,12 @@ def _button(mask, footer):
     return "unknown"
 
 
-def _scan(masks, start, end, hand, *, ink=None):
+def _scan(masks, start, end, hand, *, ink=None, widths=None, isolated=False):
     cards = []
     for i, mask in enumerate(masks):
-        for (x, y, w, h), f, suit, dbl in _symbols(mask[start:end], hand):
+        for (x, y, w, h), f, suit, dbl in _symbols(
+            mask[start:end], hand, isolated=isolated
+        ):
             if (hand and y > 82) or (not hand and not 47 <= x <= 430):
                 continue
             rank = _rank(f, dbl)
@@ -417,6 +419,8 @@ def _scan(masks, start, end, hand, *, ink=None):
                 # The rank and the small suit glyph came from the same colour mask.
                 ink[(x, start + y)] = "DH" if i == 0 else "CS"
             cards.append((x, start + y, code))
+            if widths is not None:
+                widths[cards[-1]] = w
     return sorted(cards)
 
 
@@ -450,9 +454,9 @@ def _fan_consensus(best, readings):
     return agreed[0] if len(agreed) >= 2 else best
 
 
-def _read_hand(masks, footer):
+def _read_hand(masks, footer, *, widths=None):
     """Keep the original scale when it works. The phone can show larger indices."""
-    best = _scan(masks, footer - 201, footer, True)
+    best = _scan(masks, footer - 201, footer, True, widths=widths)
     if len(best) >= 6 and all("?" not in c for _, _, c in best):
         return best
     readings = [best]
@@ -471,12 +475,20 @@ def _read_hand(masks, footer):
             )
             for mask in masks
         )
-        found = _scan(layers, 0, layers[0].shape[0], True)
+        sizes = {}
+        found = _scan(layers, 0, layers[0].shape[0], True, widths=sizes)
         if not found:
             continue
         enlarged = [(round(x / scale), top + round(y / scale), c) for x, y, c in found]
         readings.append(enlarged)
-        if any(b[0] - a[0] < 32 for a, b in pairwise(enlarged)):
+        measured = {
+            point: sizes[raw] / scale
+            for raw, point in zip(found, enlarged)
+            if raw in sizes
+        }
+        if any(
+            b[0] - a[0] < 32 for a, b in pairwise(enlarged)
+        ) and not _regular_centers(enlarged, measured):
             continue
 
         def score(cards):
@@ -484,6 +496,9 @@ def _read_hand(masks, footer):
 
         if score(enlarged) > score(best) and len(enlarged) >= len(best):
             best = enlarged
+            if widths is not None:
+                widths.clear()
+                widths.update(measured)
     return _fan_consensus(best, readings)
 
 
@@ -859,6 +874,165 @@ def _spacing_ok(hand):
     )
 
 
+def _regular_centers(hand, widths):
+    """Check a full fan by measured rank centres, not the uneven left edges."""
+    if not 8 <= len(hand) <= 13 or not widths:
+        return False
+    if any("?" in c or (x, y, c) not in widths for x, y, c in hand):
+        return False
+    if len({c for _, _, c in hand}) != len(hand) or any(
+        b[0] - a[0] < 26 for a, b in pairwise(hand)
+    ):
+        return False
+    return _aligned_ranks([(x, y, widths[x, y, c]) for x, y, c in hand])
+
+
+def _aligned_ranks(ranks):
+    # A missing outer card can still leave perfectly even internal gaps.
+    # Require both ends of a full fan and a continuous arc of indices.
+    centers = [x + w / 2 for x, y, w in ranks]
+    if not (16 <= centers[0] <= 43 and 384 <= centers[-1] <= 418):
+        return False
+    step = (centers[-1] - centers[0]) / (len(ranks) - 1)
+    if not 30 <= step <= 56:
+        return False
+    if any(b[0] - a[0] < 24 or not -14 <= b[1] - a[1] <= 4 for a, b in pairwise(ranks)):
+        return False
+    # Local and global tests reject a doubled corner or an interior hole.
+    return all(abs(b - a - step) <= 7 for a, b in pairwise(centers)) and all(
+        abs(x - centers[0] - i * step) <= 6 for i, x in enumerate(centers)
+    )
+
+
+def _rank_slots(layers):
+    """Find a whole row of ranks even when their suit symbols touch."""
+    slots = []
+    for color, layer in enumerate(layers):
+        labels, parts = _parts(layer)
+        marks = sorted(
+            (
+                p
+                for p in parts
+                if 24 <= p[2] <= 90 and 64 <= p[4] <= 89 and 7 <= p[3] <= 46
+            ),
+            key=lambda p: p[1],
+        )
+        used = set()
+        for part in marks:
+            i, x, y, w, h, area = part
+            if i in used:
+                continue
+            # Do not pair a narrow rank with the 1 of the following 10.
+            for other in marks:
+                if (
+                    area < other[5]
+                    and w <= other[3]
+                    and _ten_neighbour(labels, part, other, 2)
+                ):
+                    w = other[1] + other[3] - x
+                    used.add(other[0])
+                    break
+            slots.append((x, y, w, h, color))
+    return sorted(slots)
+
+
+def _isolated_indices(layers, slots, scale, inset):
+    # Separate adjoining suit symbols at the next card's left margin.
+    # Only the recognition pass sees these tiles. Drags use original coordinates.
+    tile = 78
+    packed = np.zeros((2, 170, len(slots) * tile), np.uint8)
+    for k, (x, y, w, h, color) in enumerate(slots):
+        cx = x + w // 2
+        left, right = cx - 31, cx + 31
+        if k and slots[k - 1][4] == color:
+            left = cx - inset
+        if k + 1 < len(slots) and slots[k + 1][4] == color:
+            nx, _, nw, _, _ = slots[k + 1]
+            right = min(right, nx + nw // 2 - inset)
+        left = max(0, left)
+        column = k * tile + tile // 2 - cx
+        packed[color, 6 : 6 + h, column + x : column + x + w] = layers[color][
+            y : y + h, x : x + w
+        ]
+        packed[color, 6 + h : 66 + h, column + left : column + right] = layers[color][
+            y + h : y + h + 60, left:right
+        ]
+    scaled = tuple(
+        cv.resize(m, None, fx=scale, fy=scale, interpolation=cv.INTER_NEAREST)
+        for m in packed
+    )
+    result = {}
+    for x, y, c in _scan(scaled, 0, len(scaled[0]), True, isolated=True):
+        k = int(x / scale) // tile
+        if k >= len(slots) or k in result or abs(y / scale - 6) > 3:
+            return {}
+        if abs(x / scale - k * tile - (tile // 2 - slots[k][2] // 2)) > 3:
+            return {}
+        result[k] = c
+    return result
+
+
+def _separate_fan(masks, footer, hand, widths):
+    """Retry touching suits only when the rank row independently fits a full fan."""
+    top = footer - 240
+    layers = tuple(m[top:footer] for m in masks)
+    slots = _rank_slots(layers)
+    if not 8 <= len(slots) <= 13 or not _aligned_ranks([p[:3] for p in slots]):
+        return hand
+    scans = [
+        _isolated_indices(layers, slots, scale, inset)
+        for scale, inset in ((0.90, 18), (0.95, 20), (0.92, 22))
+    ]
+    found = []
+    sizes = {}
+    for i, (x, y, w, h, color) in enumerate(slots):
+        votes = [s.get(i, "??") for s in scans]
+        clear = [c for c in votes if "?" not in c]
+        c = (
+            clear[0]
+            if len(clear) >= 2 and all(_compatible_card(v, clear[0]) for v in votes)
+            else "??"
+        )
+        mark = (x, y + top, c)
+        found.append(mark)
+        sizes[mark] = w
+    known = [c for _, _, c in found if c != "??"]
+    if (
+        len(known) < max(7, len(slots) - 5)
+        or len(set(known)) != len(known)
+        or len(known) <= sum("?" not in c for _, _, c in hand)
+    ):
+        return hand
+    # The game groups the hand by suit in ascending order. A contradiction
+    # vetoes this extra scan. Never use that ordering to invent a card.
+    seen = set()
+    for suit, group in groupby(known, key=lambda card: card[1]):
+        ranks = [RANKS.index(c[0]) for c in group]
+        if suit in seen or ranks != sorted(ranks):
+            return hand
+        seen.add(suit)
+    # Neither a different rank nor a displaced label may overwrite earlier evidence.
+    for x, y, c in hand:
+        if not any(
+            abs(x - u) <= 4
+            and abs(y - v) <= 5
+            and (
+                _compatible_card(c, d)
+                or (
+                    d == "??"
+                    and "?" not in c
+                    and c not in known
+                    and all(_compatible_card(s.get(i, "??"), c) for s in scans)
+                )
+            )
+            for i, (u, v, d) in enumerate(found)
+        ):
+            return hand
+    widths.clear()
+    widths.update(sizes)
+    return found
+
+
 def _ten_spacing(hand, *, retry=False):
     """Check a dense fan using rank centres. Keep the original drag coordinates."""
     if len(hand) < 10 or any("?" in c for _, _, c in hand):
@@ -917,7 +1091,7 @@ def _compact_fan(hand):
     return 32 <= min(gaps) <= 35 and max(gaps) <= min(gaps) * 1.35
 
 
-def _visible_sources(white, hand, footer, *, include_gaps=False):
+def _visible_sources(white, hand, footer, *, include_gaps=False, separated=False):
     """Keep only readable corners with room to start a drag on this card."""
     sources = []
     for i, (x, y, card) in enumerate(hand):
@@ -929,8 +1103,9 @@ def _visible_sources(white, hand, footer, *, include_gaps=False):
             continue
         # A doubled OCR mark or an overlapping neighbour invalidates only
         # the affected corners. A missed card elsewhere is immaterial.
-        if (i and x - hand[i - 1][0] < 32) or (
-            i + 1 < len(hand) and hand[i + 1][0] - x < 32
+        gap = 26 if separated else 32
+        if (i and x - hand[i - 1][0] < gap) or (
+            i + 1 < len(hand) and hand[i + 1][0] - x < gap
         ):
             continue
         strip = white[y : y + 100, x : x + 28]
@@ -939,23 +1114,34 @@ def _visible_sources(white, hand, footer, *, include_gaps=False):
     return sources
 
 
-def _reread_large_hand(frame, hand, footer):
+def _rescan_fan(layers, top):
+    sizes = {}
+    found = _read_hand(layers, 240, widths=sizes)
+    scan = [(x, y + top, c) for x, y, c in found]
+    widths = {p: sizes[q] for p, q in zip(scan, found) if q in sizes}
+    return scan, widths
+
+
+def _reread_large_hand(frame, hand, footer, *, widths=None):
     """Resolve compressed indices only on agreement of two full, aligned scans."""
     if len(hand) < 8 or not any("?" in c for _, _, c in hand):
         return hand
     # A missing 10 can itself be the reason the raw gaps look uneven.
     # Reject overlaps and jumps here, check the exact spacing after decoding.
     if any(
-        not 32 <= b[0] - a[0] <= 90 or abs(a[1] - b[1]) > 14 for a, b in pairwise(hand)
+        not 26 <= b[0] - a[0] <= 90 or abs(a[1] - b[1]) > 14 for a, b in pairwise(hand)
     ):
         return hand
     top = footer - 240
     prior = None
     for margin in (5, 11):
         layers = _masks(frame[top:footer], red_margin=margin, black_margin=margin)
-        scan = [(x, y + top, c) for x, y, c in _read_hand(layers, 240)]
+        scan, sizes = _rescan_fan(layers, top)
         if len(scan) != len(hand) or not (
-            _spacing_ok(scan) or _compact_fan(scan) or _ten_spacing(scan)
+            _spacing_ok(scan)
+            or _compact_fan(scan)
+            or _ten_spacing(scan)
+            or _regular_centers(scan, sizes)
         ):
             return hand
         if len({c for _, _, c in scan}) != len(scan):
@@ -974,21 +1160,33 @@ def _reread_large_hand(frame, hand, footer):
         ):
             return hand
         prior = scan
+    if widths is not None:
+        widths.clear()
+        widths.update(sizes)
     return prior
 
 
-def _recover_gap(frame, hand, footer):
+def _recover_gap(frame, hand, footer, *, widths=None):
     """A missing middle index leaves an oversized gap in the fan."""
-    if len(hand) < 3 or _spacing_ok(hand) or _compact_fan(hand):
+    if (
+        len(hand) < 3
+        or _spacing_ok(hand)
+        or _compact_fan(hand)
+        or _regular_centers(hand, widths)
+    ):
         return hand
     top = footer - 240
     first = None
     for margin in (7, 12):
         layers = _masks(frame[top:footer], red_margin=4, black_margin=margin)
-        found = [(x, y + top, c) for x, y, c in _read_hand(layers, 240)]
+        found, sizes = _rescan_fan(layers, top)
         if (
             len(found) != len(hand) + 1
-            or not (_spacing_ok(found) or _compact_fan(found))
+            or not (
+                _spacing_ok(found)
+                or _compact_fan(found)
+                or _regular_centers(found, sizes)
+            )
             or any("?" in c for _, _, c in found)
         ):
             return hand
@@ -1002,6 +1200,9 @@ def _recover_gap(frame, hand, footer):
         any(c == d and abs(x - u) <= 3 and abs(y - v) <= 3 for u, v, d in found)
         for x, y, c in hand
     ):
+        if widths is not None:
+            widths.clear()
+            widths.update(sizes)
         return found
     return hand
 
@@ -1906,11 +2107,22 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
     if ink_margin:
         red, black = _masks(frame, ink_margin, ink_margin, red_floor=165 - ink_margin)
     masks = (red, black)
-    hand = _read_hand(masks, footer)
+    widths = {}
+    hand = _read_hand(masks, footer, widths=widths)
+    original_hand = hand
+    if action in ("take", "lead", "done", "pass") and (
+        not hand
+        or hand[0][0] > 54
+        or hand[-1][0] < 260
+        or any(b[0] - a[0] > 65 for a, b in pairwise(hand))
+        or any("?" in c for _, _, c in hand)
+    ):
+        hand = _separate_fan(masks, footer, hand, widths)
+    separated = hand if hand is not original_hand else None
     if action in ("lead", "take", "done", "pass"):
-        hand = _recover_gap(frame, hand, footer)
+        hand = _recover_gap(frame, hand, footer, widths=widths)
     if action == "take":
-        hand = _reread_large_hand(frame, hand, footer)
+        hand = _reread_large_hand(frame, hand, footer, widths=widths)
     if not hand:
         if action == "ready":
             return {
@@ -1962,6 +2174,7 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
     # Spacing changes substantially if an obscured index is missing.
     spaced = (
         _spacing_ok(hand)
+        or _regular_centers(hand, widths)
         or (
             action in ("take", "wait")
             and _ten_spacing(hand, retry=action == "take" and interpolation is not None)
@@ -2140,7 +2353,7 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         and _separate_defence(white, board, piles, cards, trump)
     )
     if (board_ok or separate) and not complete and action == "take":
-        sources = _visible_sources(white, hand, footer)
+        sources = _visible_sources(white, hand, footer, separated=hand is separated)
         moves = visible_moves(sources, piles, trump, action)
     if repeated:
         # Both copies are untrusted. Only unambiguous same-suit drags are

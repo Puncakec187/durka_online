@@ -154,6 +154,17 @@ def encode(image, state, *, diagnostics=None):
         # as the stalled-hand retry, without copying the rest of the fan.
         contrast = tv._masks(frame, 20, 20, red_floor=145)
         fan = sorted(set(fan).union(tv._read_hand(contrast, FOOTER)))
+    # A failed suit scan used to leave blank cards in the replay. Retain
+    # just the quantised corners of a geometrically verified rank row.
+    if state.get("issue") in ("hand", "spacing") or len(state["hand"]) > len(fan):
+        top = FOOTER - 240
+        slots = tv._rank_slots(tuple(m[top:FOOTER] for m in masks))
+        if 8 <= len(slots) <= 13 and tv._aligned_ranks([p[:3] for p in slots]):
+            fan = list(fan) + [
+                (x, y + top, "??")
+                for x, y, *_ in slots
+                if not any(abs(x - u) <= 3 and abs(y + top - v) <= 4 for u, v, _ in fan)
+            ]
     if not fan:
         return reject("fan")
     _toolbar(mask, action)
