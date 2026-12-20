@@ -131,7 +131,8 @@ def classify(error):
     """Return whether recovery is possible and whether dispatch was ruled out."""
     if not isinstance(error, HTTPError):
         return isinstance(error, NETWORK), isinstance(
-            error, (vsphone.BeforeDispatch, services.RateLimited)
+            error,
+            (vsphone.BeforeDispatch, services.RateLimited, services.ConnectionNotMade),
         )
     with error:
         if error.code not in (408, 409, 429, 500, 502, 503, 504):

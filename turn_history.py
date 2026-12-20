@@ -48,6 +48,7 @@ class Drag:
     visible: int = 0
     unchanged: int = 0
     alternate: str | None = None
+    matched_fan: bool = False
 
 
 class BoardMemory:
@@ -313,6 +314,33 @@ class OwnPlays:
             rejected,
             verified=verified,
         )
+
+    def last_cover(self):
+        """A defence to check against new, directly visible pairs in this bout."""
+        d = self.pending
+        if (
+            not d
+            or d.action != "take"
+            or not d.target
+            or d.rejected
+            or not isinstance(d.empty, bool)
+            or not ((d.verified and d.can_replan) or d.matched_fan)
+            or sum(b is None for _, b in d.piles) != 1
+            or (d.target, None) not in d.piles
+        ):
+            return None
+        return {
+            "hand": [c for c in d.hand if c not in (d.card, "??")],
+            "pairs": [[a, d.card if a == d.target else b] for a, b in d.piles],
+            "stock_empty": d.empty,
+            "proven": [
+                [a, b]
+                for a, b in d.piles
+                if b
+                and self.board.layout.get(a) == b
+                and {a, b} <= self.board.confirmed
+            ],
+        }
 
     def _after_drag(self, hand, state):
         drag = self.pending

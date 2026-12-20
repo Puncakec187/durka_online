@@ -1,10 +1,12 @@
 """Two live ports with local frames and no network calls."""
 
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from urllib.error import URLError
 
 from PIL import Image
 from test_own_turns import view
@@ -136,6 +138,113 @@ class ParallelRecovery(TestCase):
         self.inventory(a.code, b.code)
         a.tick()
         self.assertEqual(a.control.action.call_args.args[1]["frame"], (1, 2))
+
+    @patch("live_phone.time.sleep")
+    def test_inventory_lost_after_capture_finishes_started_game_even_on_soft_pause(
+        self, _
+    ):
+        a, b = self.a, self.b
+        self.db.set("farm", False)
+        capture = a._capture.side_effect
+
+        def drop_status():
+            frame = capture()
+            self.inventory(b.code)
+            return frame
+
+        a._capture.side_effect = drop_status
+        a.tick()
+        a.control.action.assert_not_called()
+        self.assertTrue(self.db.refresh.is_set())
+        self.assertIsNotNone(a._recovery)
+        self.assertFalse(self.db.phone(1)["guard"])
+        self.inventory(a.code, b.code)
+        a._capture.side_effect = capture
+        a.tick()
+        a.control.action.assert_called_once()
+        self.assertEqual(a.control.action.call_args.args[1]["frame"], (1, 3))
+        self.assertFalse(a.link.interrupted)
+        self.assertFalse(self.db.config()["farm"])
+        self.assertFalse(self.db.notifications)
+
+    @patch("live_phone.time.sleep")
+    def test_timeout_then_stale_inventory_waits_for_changed_board_and_resumes(self, _):
+        a, b = self.a, self.b
+
+        def same_table():
+            g = view("QS 8H JH 9C KC", [["6S", "9S"]], "done", trump="C")
+            a.last = time.monotonic()
+            return {"frame": a._capture.call_count, "game": g}, None, g
+
+        def next_table():
+            g = view("QS 8H JH 9C KC 7D", [["7H", None]], "take", trump="C")
+            a.last = time.monotonic()
+            return {"frame": a._capture.call_count, "game": g}, None, g
+
+        a._capture.side_effect = same_table
+        a.control.action.side_effect = [services.TemporaryError("PRIVATE"), None]
+        a.tick()
+        self.assertTrue(a.link.interrupted)
+        self.assertTrue(self.db.refresh.is_set())
+        a.tick()
+        a.control.action.assert_called_once()
+        game = same_table()[2]
+        self.db.info["vs"] -= 105
+        a._tick({}, None, game)
+        self.assertFalse(self.db.phone(1)["guard"])
+        self.assertTrue(self.db.config()["farm"])
+        self.inventory(a.code, b.code)
+        a.tick()
+        a.control.action.assert_called_once()
+        b.tick()
+        b.control.action.assert_called_once()
+        a._capture.side_effect = next_table
+        a.tick()
+        self.assertEqual(a.control.action.call_count, 2)
+        self.assertFalse(a.link.interrupted)
+        self.assertFalse(self.db.notifications)
+        self.assertNotIn("PRIVATE", str(self.db.sql("select note from logs")))
+
+    def test_preconnect_is_distinct_from_unknown_delivery(self):
+        opener = Mock()
+        for error, unsent in (
+            (socket.gaierror(), True),
+            (ConnectionRefusedError(), True),
+            (TimeoutError(), False),
+            (ConnectionResetError(), False),
+        ):
+            opener.open.side_effect = URLError(error)
+            with (
+                patch("services.urllib.request.build_opener", return_value=opener),
+                self.assertRaises(services.TemporaryError) as err,
+            ):
+                services.fetch("https://example.invalid/", {}, b"x")
+            self.assertEqual(phone_link.classify(err.exception), (True, unsent))
+
+    def test_missing_inventory_cannot_hide_replaced_match_or_hard_stop(self):
+        a = self.a
+        self.assertTrue(a._online())
+        self.db.set("farm", False)
+        self.db.sql("UPDATE phones SET online=0,stake=250 WHERE id=1")
+        with self.assertRaises(live_phone.Check):
+            a._tick({}, None, defence(False))
+        self.db.halt = True
+        with self.assertRaises(live_phone.Check):
+            a._tick({}, None, defence(False))
+        a.control.action.assert_not_called()
+
+    def test_inventory_gap_before_ready_keeps_original_reservation(self):
+        a, b = self.a, self.b
+        self.db.sql("UPDATE phones SET started=NULL WHERE id=1")
+        a.phase = "farm_waiting"
+        self.inventory(b.code)
+        self.assertEqual(self.db.refs[1], a.code)
+        self.assertFalse(a.allowed("farm"))
+        a._tick({}, None, {"phase": "table", "action": "ready"})
+        a.control.action.assert_not_called()
+        self.inventory(a.code, b.code)
+        self.assertTrue(a.allowed("farm"))
+        self.assertEqual(self.db.phone(1)["stake"], 100)
 
     def test_explicit_rejection_only(self):
         with patch.dict(services.KEYS, VSPHONE_KEY="demo", VSPHONE_SECRET="demo"):

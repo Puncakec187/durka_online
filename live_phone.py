@@ -89,6 +89,7 @@ class Port:
     _setup_wait = None
     _setup_retry_at = 0
     _check_create_at = None
+    _inventory_retry = 0.0
 
     def __init__(self, db, pid, code):
         if identifier(code) != db.phone(pid)["key"]:
@@ -184,7 +185,22 @@ class Port:
         if self.match is not None and self.match != match:
             raise Check("Партия изменилась во время восстановления")
         self.match = match
-        return p["online"] and now() - self.db.info["vs"] <= 100
+        fresh = p["online"] and now() - self.db.info["vs"] <= 100
+        if not fresh and time.monotonic() >= self._inventory_retry:
+            self._inventory_retry = time.monotonic() + 5
+            self.db.refresh.set()
+        return fresh
+
+    def _wait_inventory(self):
+        """A missing status is temporary, even while finishing a paused farm."""
+        self._online()  # rejects cancelled, expired or replaced jobs
+        if self._recovery is None:
+            p = self.db.phone(self.pid)
+            age = max(0, now() - self.db.info["vs"])
+            self._link_event(
+                f"Сверяю статус устройства · в сети {int(p['online'])} · данные {age} с"
+            )
+        self._recover_connection()
 
     def capture(self):
         p = self.db.phone(self.pid)
@@ -244,6 +260,7 @@ class Port:
                     g = second
         if self.db.refs.get(self.pid) != self.code:
             raise Check("Список телефонов изменился")
+        context = None
         if self.phase in ("playing", "await_deal") and g.get("phase") == "table":
             same_deal = self.phase == "playing" and self.memory.epoch == self.link.epoch
             if self.phase == "await_deal":
@@ -252,32 +269,58 @@ class Port:
                 self._clear_stall("reconnect")
             elif g.get("action") in ("wait", "ready"):
                 self._clear_stall(g["action"])
-            if g.get("uncertain") and self.db.phone(self.pid)["job"] == "farm":
-                # Retry locally before observing this frame exactly once.
+            active = (
+                self.db.phone(self.pid)
+                if g.get("uncertain") or self._diagnostics
+                else None
+            )
+            if active and active["job"] == "farm":
+                # Preserve the evidence that was available BEFORE observing
+                # this capture. A replay must not learn from the future.
                 hand = self.memory.hand
                 expected = hand.expected
                 if expected is None and len(hand.confirmed) == len(hand.order):
                     expected = hand.confirmed
-                fixed = table_view.recover_frame(
-                    im,
-                    g,
-                    trump=self.memory.trump if same_deal else None,
-                    expected=expected if same_deal else None,
-                    discarded=self.memory.out if same_deal else (),
-                    attacks=self.memory.own.visible_attacks(g) if same_deal else None,
-                    confirmed_pairs=self.memory.own.board.confirmed_pairs(g)
-                    if same_deal and g.get("pair_check")
+                context = {
+                    "last_cover": self.memory.own.last_cover()
+                    if same_deal and g.get("follow_check")
+                    else None,
+                    "stalled": bool(
+                        same_deal
+                        and self._read_stall
+                        and self._read_stall[0] == active["started"]
+                        and time.monotonic() - self._read_stall[1]
+                        >= stall_diagnostics.CAPTURE_SECONDS
+                    ),
+                    "trump": self.memory.trump if same_deal else None,
+                    "expected": set(expected)
+                    if same_deal and expected is not None
+                    else None,
+                    "discarded": set(self.memory.out) if same_deal else (),
+                    "attacks": self.memory.own.visible_attacks(g)
+                    if same_deal
+                    else None,
+                    "confirmed_pairs": self.memory.own.board.confirmed_pairs(g)
+                    if same_deal
                     else (),
-                )
-                if fixed is not g:
-                    g = f["game"] = fixed
+                }
+                if g.get("uncertain"):
+                    fixed = table_view.recover_frame(im, g, **context)
+                    if fixed is not g:
+                        g = f["game"] = fixed
         if self.phase == "playing":
             self.memory.observe(g, epoch=self.link.epoch)
             if self._diagnostics:
                 active = self.db.phone(self.pid)
                 if active and active["job"] == "farm" and active["started"]:
                     self._diagnose(
-                        "observe", g, self.memory, self.link.epoch, active["started"]
+                        "observe",
+                        g,
+                        self.memory,
+                        self.link.epoch,
+                        active["started"],
+                        im,
+                        context,
                     )
                     if g.get("phase") != "table":
                         self._clear_stall("left_table")
@@ -380,12 +423,37 @@ class Port:
                     else "стол изменился при сверке"
                 )
                 return
+            if self.phase == "return_balance":
+                # Nothing was sent. Never repeat Back. The profile can be
+                # requested from a newly verified lobby on the next tick.
+                if point == PROFILE_TAB:
+                    self.profile_sent = False
+                self._wait_inventory()
+                return
+            if self.phase == "await_deal" and point == READY:
+                # The Ready gesture was never dispatched on this frame.
+                return False
             raise Check("Устаревший кадр · проверьте стол")
         if not point or not self.allowed(kind):
             # Inventory may have changed between the frame and dispatch checks.
-            if point and active and self.phase == "playing" and not self._online():
-                self.last_move = None
-                self.link.lost(reason="статус изменился перед касанием")
+            if (
+                active
+                and self.phase == "await_deal"
+                and point == READY
+                and not self._online()
+            ):
+                return False
+            if (
+                point
+                and active
+                and self.phase in ("playing", "return_balance")
+                and not self._online()
+            ):
+                if self.phase == "playing":
+                    self.last_move = None
+                elif point == PROFILE_TAB:
+                    self.profile_sent = False
+                self._wait_inventory()
                 return
             raise Check("Управление остановлено")
         if (
@@ -432,6 +500,11 @@ class Port:
                 if not self.link.dispatch(lambda: self.control.action(self.s, data)):
                     if self.phase == "playing" and self.link.previous is None:
                         self.last_move = None
+                    if self.phase == "playing":
+                        # Reopen the preview and request fresh inventory. The
+                        # link retains the unknown command until the position
+                        # changes. Do not clear the last move on mere timeout.
+                        self._recover_connection()
                     if self.phase == "return_balance" and point == PROFILE_TAB:
                         self._retry_profile_later()
                     return
@@ -465,6 +538,12 @@ class Port:
                     self.link.completed()
                     if not self.link.interrupted:
                         self.memory.played(f["game"], point, rejected=done is False)
+                        if self._diagnostics and done is True and len(point) == 4:
+                            self._diagnose(
+                                "acknowledged",
+                                self.db.phone(self.pid),
+                                self.memory.own.pending,
+                            )
                 return
             if kind in ("farm", "balance"):
                 self._send_setup(data, point)
@@ -973,7 +1052,24 @@ class Port:
             self.rival_ready = rival
             self.ready_retry = retry
             self.ready_at = 0
-        self.act(f, READY, "farm")
+        if self.act(f, READY, "farm") is False:
+            # Only a local preflight failure returns False. An ambiguous API
+            # response retains the reservation and is never sent a second time.
+            with db.lock:
+                latest = db.phone(self.pid)
+                self._online()
+                if not replacement:
+                    db.sql(
+                        "UPDATE phones SET started=NULL,opponent='' WHERE id=? AND started=? AND job='farm' AND guard=0",
+                        (self.pid, latest["started"]),
+                    )
+                    self.phase = "farm_waiting"
+                    self.match = None
+                else:
+                    self.ready_at = time.monotonic()
+                self.ready_candidate = None
+                self.status("Обновляю кадр перед готовностью")
+            return
         if not self.link.interrupted:
             self.ready_at = time.monotonic()
         self.status(f"Свой стол · {p['stake']} кр. · ожидание раздачи")
@@ -1012,7 +1108,7 @@ class Port:
         if reason:
             g = {**g, "issue": reason}
         self._waiting_for_read(g, p)
-        if self._read_stall and self._read_stall[2] and self._diagnostics:
+        if self._read_stall and self._diagnostics:
             self._diagnose(
                 "blocked",
                 p,
@@ -1446,10 +1542,27 @@ class Port:
             self.status("Проверьте незавершённое задание")
             return
         if not self.allowed(kind):
+            if (
+                kind == "farm"
+                and p["job"] == "farm"
+                and p["started"]
+                and not db.halt
+                and p["enabled"]
+                and not p["guard"]
+                and not p["oid"]
+                and p["balance"] is not None
+                and self.phase
+                in ("playing", "await_deal", "return_balance", "verify_deal")
+            ):
+                # Inventory can expire between capture and this permission
+                # check. Discard the frame. A soft pause only forbids new deals.
+                self._wait_inventory()
+                return
             if p["job"] and (
                 db.halt
                 or kind == "farm"
                 and not cfg["farm"]
+                and not p["started"]
                 or kind == "delivery"
                 and not cfg["delivery"]
             ):
@@ -1525,6 +1638,10 @@ class Port:
                 self.profile_sent = False
                 self.memory = strategy.TableMemory()
                 self.memory.observe(g, epoch=self.link.epoch)
+                if kind == "farm" and self._diagnostics:
+                    self._diagnose(
+                        "observe", g, self.memory, self.link.epoch, p["started"], im
+                    )
             if phase == "table" and g["action"] != "ready" and self.phase == "playing":
                 if g.get("hand") and not g.get("uncertain", True):
                     self.saw_hand = True
@@ -1533,6 +1650,8 @@ class Port:
                         self._blocked(g, p, im, "connection_check")
                     return
                 if kind == "farm" and self.memory.own.waiting:
+                    if self._diagnostics and now() - self.last_move_at >= 4:
+                        self._blocked(g, p, im, "unchanged_after_move")
                     self.status("Сверяю стол после хода")
                     return
                 self.play(f, im, g, p)

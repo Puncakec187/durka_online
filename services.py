@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import socket
 import sqlite3
 import time
 import urllib.error
@@ -22,6 +23,10 @@ class ExternalError(Exception):
 
 class TemporaryError(ExternalError, vsphone.TransportError):
     """Transient upstream failure. Never retry a write on this signal."""
+
+
+class ConnectionNotMade(TemporaryError):
+    """DNS lookup or connection establishment failed before the request."""
 
 
 class RateLimited(TemporaryError):
@@ -48,6 +53,12 @@ def fetch(url, headers, body=None, timeout=15):
             return payload.decode("utf-8")
     except (OSError, ValueError, IncompleteRead) as err:
         code = getattr(err, "code", None)
+        if (
+            isinstance(err, urllib.error.URLError)
+            and code is None
+            and isinstance(err.reason, (socket.gaierror, ConnectionRefusedError))
+        ):
+            raise ConnectionNotMade("Нет соединения с сервисом") from None
         if isinstance(err, urllib.error.HTTPError):
             with err:
                 if code == 429:

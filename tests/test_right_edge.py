@@ -68,6 +68,55 @@ def frame(action, *, shift=0, hidden=False, extra=False, height=169):
 
 
 class RightEdge(TestCase):
+    def test_patterned_discard_pile_cannot_hide_new_attack(self):
+        # Game 110. White diamonds in the right-hand patterned back touch
+        # one another only AFTER closing. A continuous second face must stay.
+        a = canvas()
+        a[300:481, 54:184] = 255
+        a[302:485, 207:333] = 255
+        for x in range(458, 486, 10):
+            for y in range(356, 458, 12):
+                a[y : y + 6, x : x + 6] = 255
+        marks = [
+            (63, 316, "8S"),
+            (97, 329, "TS"),
+            (216, 313, "8H"),
+            (246, 330, "9H"),
+            (360, 316, "9S"),
+        ]
+        fan = [(18, 738, "QS"), (125, 721, "KS"), (232, 708, "8D"), (336, 699, "JD")]
+
+        def read():
+            with (
+                patch.object(tv, "_button", return_value="take"),
+                patch.object(tv, "_trump_and_stock", return_value=("C", False)),
+                patch.object(tv, "_read_hand", return_value=fan),
+                patch.object(
+                    tv,
+                    "_scan",
+                    side_effect=lambda layers, start, *args, **kw: (
+                        marks if start else []
+                    ),
+                ),
+            ):
+                return tv.read_table(Image.fromarray(a).resize((1080, 2220)))
+
+        # Slight tilt makes the face wider than 99 px on the horizontal axis.
+        polygon = tv.cv.boxPoints(((402, 380), (91, 151), -5)).astype("int32")
+        tv.cv.fillPoly(a, [polygon], (255, 255, 255))
+        with patch.object(tv, "_remove_rim_flecks"):
+            self.assertTrue(read()["uncertain"])
+        first, fresh = read(), read()
+        self.assertFalse(fresh["uncertain"])
+        self.assertEqual(fresh["piles"][-1], ["9S", None])
+        play(first, fresh).assert_called_once_with(
+            "new", (*fresh["centers"]["QS"], *fresh["targets"]["9S"]), "farm"
+        )
+        a[328:469, 385:478] = 255
+        hidden = read()
+        self.assertTrue(hidden["uncertain"])
+        play(first, hidden).assert_not_called()
+
     def test_pass_after_throw_still_adds_matching_ace(self):
         memory = strategy.TableMemory()
         for _ in range(2):

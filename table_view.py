@@ -73,6 +73,34 @@ def _features(patch, tilt):
     return np.array(out)
 
 
+def _ten_neighbour(labels, part, neighbour, scale):
+    """Tilt can make the bounding boxes of 1 and 0 overlap horizontally."""
+    _, x, y, w, h, area = part
+    _, u, v, width, height, ink = neighbour
+    gap = u - x - w
+    if not (
+        u > x
+        and -6 * scale <= gap <= 4 * scale
+        and abs(y - v) <= 3 * scale
+        and u + width - x <= (46 if scale == 2 else 27)
+    ):
+        return False
+    if gap >= -2 * scale:
+        return True
+    # Do not merge two neighbouring cards. A narrow first stem must be
+    # followed by a closed zero of similar height with one long inner hole.
+    if not (
+        abs(h - height) <= 4 * scale
+        and area < ink
+        and w <= width
+        and 0.13 * h <= u - x <= 0.38 * h
+    ):
+        return False
+    inverse = 1 - np.pad(_blob(labels, neighbour), 1)
+    holes = [p for p in _parts(inverse)[1] if p[1] and p[2]]
+    return len(holes) == 1 and holes[0][4] >= 0.65 * height
+
+
 def _symbols(mask, hand):
     labels, parts = _parts(mask)
     scale = 2 if hand else 1
@@ -96,14 +124,7 @@ def _symbols(mask, hand):
         if i in seen:
             continue
         next_mark = next(
-            (
-                p
-                for p in marks
-                if p[1] > x
-                and -2 * scale <= p[1] - x - w <= 4 * scale
-                and abs(p[2] - y) <= 3 * scale
-                and p[1] + p[3] - x <= (46 if hand else 27)
-            ),
+            (p for p in marks if _ten_neighbour(labels, part, p, scale)),
             None,
         )
         if next_mark:
@@ -198,16 +219,60 @@ def _rank(f, double):
     return "?"
 
 
+def _check_rank_shape(rank, patch, features):
+    """Distinguish the printed Д, В, 8 and an isolated zero by their counters."""
+    h, w = patch.shape
+    if not 0.19 < features[0] < 0.42 or not 0.16 * h <= w <= 0.57 * h:
+        return rank
+    holes = [
+        p for p in _parts(1 - np.pad(patch, 1))[1] if p[1] and p[2] and p[4] >= 0.20 * h
+    ]
+    margin = round(h * 0.09)
+    if len(holes) == 1 and holes[0][4] >= 0.70 * h:
+        # A queen has a continuous opening with a wide foot below it.
+        # A lone zero from a fractured 10 has no foot and is not a jack.
+        span = w - patch.argmax(1) - patch[:, ::-1].argmax(1)
+        if (
+            span[-margin - 1 :].max()
+            >= 1.18 * np.median(span[2 * margin : -2 * margin])
+            and min(features[6], features[9], features[12]) > 0.87
+        ):
+            return "Q"
+        return "?" if rank in ("J", "8") else rank
+    if len(holes) != 2 or not all(0.23 * h <= p[4] <= 0.49 * h for p in holes):
+        return rank
+    if rank == "J" and features[-1] < 0.06:
+        return rank
+    # Estimate the tilt of the left edge, independently of the suit below.
+    # В has a straight stem, while the waist of 8 curves inwards.
+    edge = patch.argmax(1)[margin:-margin]
+    y = np.arange(len(edge)) - (len(edge) - 1) / 2
+    deviation = np.abs(edge - edge.mean() - y * ((y @ edge) / (y @ y))).max() / h
+    if deviation < 0.023 and features[-1] < 0.085 and features[-2] < 0.16:
+        return "J"
+    if deviation > 0.030 and features[-1] > 0.09:
+        return "8"
+    return rank
+
+
 def _suit(blob, red):
     top, neck, center, lower, base = [a.mean() for a in np.array_split(blob, 5)]
     if not 0.35 <= blob.mean() <= 0.78:
         return "?"
     if red:
-        if top > 0.4 and neck > 0.75:
+        if (top > 0.4 and neck > 0.75) or (
+            top > 0.28 and neck > 0.90 and center > 0.70 and base < 0.26
+        ):
             return "H"
         if top < 0.32 and center > 0.63 and base < 0.36:
             return "D"
-    elif top < 0.44 and (neck < 0.56 or (neck < 0.62 and top > 0.25 and lower < 0.39)):
+    elif top < 0.22 and neck > 0.50 and center > 0.85 and lower > 0.55 and base < 0.37:
+        return "S"
+    elif top < 0.44 and (
+        neck < 0.56
+        or (neck < 0.62 and top > 0.25 and lower < 0.39)
+        or (neck < 0.66 and top > 0.30 and lower < 0.35 and center > 0.85)
+    ):
         return "C"
     elif neck >= 0.56 and top < 0.38 and center > 0.80:
         return "S"
@@ -248,20 +313,23 @@ def _trump_and_stock(frame, masks):
     return normal
 
 
+def _trump_regions(red_mask, black_mask):
+    """Use the same candidate shapes for live recognition and local replay."""
+    yield True, red_mask
+    yield False, black_mask
+    # A compressed club can split into lobes on both axes.
+    for shape in ((1, 3), (3, 3)):
+        yield (
+            False,
+            cv.morphologyEx(black_mask, cv.MORPH_CLOSE, np.ones(shape, np.uint8)),
+        )
+
+
 def _read_trump(frame, red_mask, black_mask):
     # A horizontal indicator under the deck, then a large upright suit.
     # The stock is higher on a short portrait display. The masks start at 325.
     top = min(40, max(0, round(len(frame) * 0.37) - 325))
-    regions = [(True, red_mask), (False, black_mask)]
-    # A compressed club can split into lobes on both axes.
-    for shape in ((1, 3), (3, 3)):
-        regions.append(
-            (
-                False,
-                cv.morphologyEx(black_mask, cv.MORPH_CLOSE, np.ones(shape, np.uint8)),
-            )
-        )
-    for red, region in regions:
+    for red, region in _trump_regions(red_mask, black_mask):
         labs, items = _parts(region)
         for part in items:
             _, x, y, w, h, _ = part
@@ -339,7 +407,12 @@ def _scan(masks, start, end, hand, *, ink=None):
         for (x, y, w, h), f, suit, dbl in _symbols(mask[start:end], hand):
             if (hand and y > 82) or (not hand and not 47 <= x <= 430):
                 continue
-            code = _rank(f, dbl) + _suit(suit, i == 0)
+            rank = _rank(f, dbl)
+            if not dbl and rank in ("J", "Q", "8", "?") and min(f[6], f[12]) >= 0.8:
+                rank = _check_rank_shape(
+                    rank, mask[start + y : start + y + h, x : x + w], f
+                )
+            code = rank + _suit(suit, i == 0)
             if ink is not None and code[1] == "?":
                 # The rank and the small suit glyph came from the same colour mask.
                 ink[(x, start + y)] = "DH" if i == 0 else "CS"
@@ -347,11 +420,42 @@ def _scan(masks, start, end, hand, *, ink=None):
     return sorted(cards)
 
 
+def _fan_consensus(best, readings):
+    """Reject one low speck only when two scales agree on the entire fan."""
+    if (
+        len(best) < 5
+        or [c for _, _, c in best if "?" in c] != ["??"]
+        or _spacing_ok(best)
+        or not _extra_index(best)
+    ):
+        return best
+    corners = {c: (x, y) for x, y, c in best if c != "??"}
+    if len(corners) != len(best) - 1:
+        return best
+    agreed = []
+    for read in readings:
+        if read is best:
+            continue
+        # A second sighting of the unknown or any contradicting symbol
+        # vetoes removal, even if it came from a partial read.
+        for x, y, c in read:
+            if c not in corners:
+                return best
+            u, v = corners[c]
+            if abs(x - u) > 4 or abs(y - v) > 4:
+                return best
+        if [c for _, _, c in read] == list(corners) and _spacing_ok(read):
+            agreed.append(read)
+    # Return one whole scan, never combine coordinates from different scales.
+    return agreed[0] if len(agreed) >= 2 else best
+
+
 def _read_hand(masks, footer):
     """Keep the original scale when it works. The phone can show larger indices."""
     best = _scan(masks, footer - 201, footer, True)
     if len(best) >= 6 and all("?" not in c for _, _, c in best):
         return best
+    readings = [best]
     top = footer - 240
     # With five cards the outer index is tilted. A single resize can split
     # the club stem on the last card or lose its neighbour. Compare whole
@@ -371,6 +475,7 @@ def _read_hand(masks, footer):
         if not found:
             continue
         enlarged = [(round(x / scale), top + round(y / scale), c) for x, y, c in found]
+        readings.append(enlarged)
         if any(b[0] - a[0] < 32 for a, b in pairwise(enlarged)):
             continue
 
@@ -379,7 +484,7 @@ def _read_hand(masks, footer):
 
         if score(enlarged) > score(best) and len(enlarged) >= len(best):
             best = enlarged
-    return best
+    return _fan_consensus(best, readings)
 
 
 def first_visible_card(image):
@@ -403,6 +508,16 @@ def first_visible_card(image):
     return (left + 50, 1780)
 
 
+def _remove_rim_flecks(white, footer):
+    """Keep connected faces intact before closing gaps in patterned backs."""
+    # Label the whole possible face including the corner left of the rim.
+    # Otherwise the edge of a tilted card can look like isolated dots.
+    strip = white[171 : footer - 205, 336:]
+    _, labels, stats, _ = cv.connectedComponentsWithStats(strip, 8)
+    rim = strip[:, 104:]
+    rim[stats[labels[:, 104:], cv.CC_STAT_AREA] < 128] = 0
+
+
 def _single_card(labels, part, *, max_length=164):
     """Measure the card along its own axes, including on a tilted table."""
     contour = cv.findNonZero(_blob(labels, part))
@@ -415,7 +530,9 @@ def _single_card(labels, part, *, max_length=164):
     )
 
 
-def _right_edge_single(white, rect, mark, *, history, trace):
+def _right_edge_single(
+    white, rect, mark, *, history, trace, rim_singles=None, follow=None
+):
     """Recheck the whole face, including the strip outside the table crop."""
     x, y, w, h = rect
     cx, cy, code = mark
@@ -438,6 +555,32 @@ def _right_edge_single(white, rect, mark, *, history, trace):
     if abs(left - pad) > 4 or abs(top - pad) > 4:
         return False
     if _single_card(labels, face):
+        return True
+    # Keep borderline shapes as evidence only, never on a regular read.
+    # Different filters can connect the same decoration to the lower or
+    # right border. One read still has to reach BOTH borders.
+    if (
+        follow is not None
+        and 87 <= w <= 104
+        and 149 <= h <= 164
+        and 3 <= dx <= 18
+        and 6 <= dy <= 20
+        and 0 <= patch.shape[1] - left - width <= pad
+        and h - 1 <= height <= h + pad + 1
+    ):
+        follow.append(left + width == patch.shape[1] and height >= h + pad - 1)
+        return True
+    # A border decoration can join a card during morphological closing. Only
+    # flag this on a second pass where the cropped face independently passed
+    # the ordinary single-card test. Width alone cannot distinguish a cover.
+    if (
+        rim_singles is not None
+        and left + width == patch.shape[1]
+        and height >= h + pad - 1
+        and 2 <= dx <= 19
+        and 5 <= dy <= 20
+    ):
+        rim_singles.append(code)
         return True
     if not (
         86 <= w <= 104
@@ -464,6 +607,8 @@ def _piles(
     trace=None,
     recheck_pairs=False,
     edge_defence=False,
+    rim_singles=None,
+    follow=None,
 ):
     # Detect physical piles independently from ranks to catch hidden/partial cards.
     layer = white[171:636, 49:451].copy()
@@ -490,7 +635,15 @@ def _piles(
         edge = x + w == 451
         if edge and len(visible) == 1:
             overlapping = not _right_edge_single(
-                white, (x, y, w, h), visible[0], history=edge_defence, trace=trace
+                white,
+                (x, y, w, h),
+                visible[0],
+                history=edge_defence,
+                trace=trace,
+                follow=follow,
+                rim_singles=rim_singles
+                if rim_singles is not None and _single_card(labels, part)
+                else None,
             )
         else:
             overlapping = len(visible) == 1 and (
@@ -531,6 +684,54 @@ def _piles(
     return [
         [a, b] for _, _, a, b in sorted(piles, key=lambda p: (round(p[0] / 100), p[1]))
     ], complete and counted == len(marks)
+
+
+def _recover_pair(frame, masks, white, board, piles):
+    """Re-read one obscured corner without changing any other pile or role."""
+    if (
+        sum(c == "??" for pair in piles for c in pair) != 1
+        or not any(a and b and "??" in (a, b) for a, b in piles)
+        or any("?" in c for _, _, c in board)
+    ):
+        return None
+    prior = None
+    for margin in (12, 20):
+        layers = _masks(frame[170:636], margin, margin, red_floor=165 - margin)
+        if prior is None and all(
+            np.array_equal(new, base[170:636]) for new, base in zip(layers, masks)
+        ):
+            return None
+        marks = [(x, y + 170, c) for x, y, c in _scan(layers, 0, len(layers[0]), False)]
+        if (
+            len(marks) != len(board) + 1
+            or any("?" in c for _, _, c in marks)
+            or len({c for _, _, c in marks}) != len(marks)
+            or any(
+                not any(
+                    c == d and abs(x - u) <= 3 and abs(y - v) <= 4 for u, v, d in marks
+                )
+                for x, y, c in board
+            )
+        ):
+            return None
+        groups, valid = _piles(white, marks)
+        if (
+            not valid
+            or len(groups) != len(piles)
+            or any(
+                (a != "??" and a != b) or (a == "??" and b is None)
+                for old, new in zip(piles, groups)
+                for a, b in zip(old, new)
+            )
+        ):
+            return None
+        if prior is not None and any(
+            c != d or abs(x - u) > 3 or abs(y - v) > 4
+            for (x, y, c), (u, v, d) in zip(prior, marks)
+        ):
+            return None
+        prior = marks
+    return marks, groups, True
 
 
 def _read_board(frame, masks, white, *, ink=None):
@@ -604,6 +805,12 @@ def _read_board(frame, masks, white, *, ink=None):
             break
         candidate = marks, groups
     else:
+        # Try faint ink only after every normal retry has failed. Never
+        # override even a single conflicting, complete interpretation.
+        if not complete and candidate is None:
+            pair = _recover_pair(frame, masks, white, board, piles)
+            if pair:
+                return pair
         return original
 
     # A missing top stroke can shorten the raw index by up to 8 rows.
@@ -1384,6 +1591,160 @@ def _before_trump(raw, first, second, trump, expected, discarded):
     return result
 
 
+def _rim_defence(raw, first, second, discarded):
+    """Only permit a matching-suit drag on the sole unresolved attack."""
+    for read in (first, second):
+        if (
+            not read
+            or not read.get("rim_check")
+            or not _same_read(raw, read)
+            or not _same_read(raw["rim_check"], read["rim_check"])
+        ):
+            return raw
+    check = raw["rim_check"]
+    piles = check["piles"]
+    (target,) = check["targets"]
+    old = {c for pair in piles if pair[1] for c in pair}
+    if (
+        target[0] not in {c[0] for c in old}
+        or not old.union(raw["hand"], [target]).isdisjoint(discarded)
+        or any(b and not beats(b, a, raw["trump"]) for a, b in piles)
+    ):
+        return raw
+    cards = [
+        c for c in raw["hand"] if c[1] == target[1] and beats(c, target, raw["trump"])
+    ]
+    if not cards:
+        return raw
+    result = dict(
+        raw,
+        **check,
+        cover_only=True,
+        cover_cards=cards,
+        moves=visible_moves(cards, piles, raw["trump"], "take"),
+        edge_defence=True,
+        rescanned=True,
+    )
+    result.pop("rim_check")
+    result["report"] = report(result)
+    return result
+
+
+def _follow_defence(image, raw, last, trump, expected, discarded):
+    """Verify one new rightmost attack after our last visible cover."""
+    hand = raw["hand"]
+    pairs = last["pairs"]
+    check = raw["follow_check"]
+    target = check["target"]
+    seen = [c for pair in pairs for c in pair]
+    cards = [*hand, *seen, target]
+    if (
+        raw.get("issue") != "transition"
+        or raw["action"] != "take"
+        or raw["trump"] != trump
+        or raw["stock_empty"] != last["stock_empty"]
+        or hand != last["hand"]
+        or (expected and set(hand) != set(expected))
+        or len(pairs) != len(raw["piles"]) - 1
+        or len(cards) != len(set(cards))
+        or not set(cards).isdisjoint(discarded)
+        or any(not c or "?" in c for c in cards)
+        or any(not beats(b, a, trump) for a, b in pairs)
+        or target[0] not in {c[0] for c in seen}
+    ):
+        return raw
+    # Only repair a physically impossible duplicate in a previously
+    # confirmed pair. The new scan must read the original pair directly.
+    differences = [(a, b) for a, b in zip(raw["piles"][:-1], pairs) if a != b]
+    if differences:
+        wrong, previous = differences[0]
+        if (
+            len(differences) != 1
+            or previous not in last["proven"]
+            or wrong[1] != previous[1]
+            or wrong[0] not in hand
+            or wrong[0][0] != previous[0][0]
+            or {wrong[0][1], previous[0][1]} not in ({"S", "C"}, {"H", "D"})
+            or beats(wrong[1], wrong[0], trump)
+        ):
+            return raw
+    legal = [c for c in hand if beats(c, target, trump)]
+    sources = [c for c in legal if c[1] == target[1]]
+    if not sources and (len(legal) != 1 or differences):
+        return raw
+    strict = check["both"]
+    for mode, margin in ((cv.INTER_LINEAR, 8), (cv.INTER_LANCZOS4, 12)):
+        other = read_table(image, interpolation=mode, ink_margin=margin)
+        if not other or not other.get("follow_check"):
+            return raw
+        fresh = other["follow_check"]
+        if (
+            any(raw[k] != other[k] for k in ("hand", "action", "trump", "stock_empty"))
+            or other["piles"] != [*pairs, [target, "??"]]
+            or not _same_read(check, fresh)
+        ):
+            return raw
+        strict |= fresh["both"]
+        if sources and strict:
+            break
+    if not strict:
+        return raw
+    piles = [*pairs, [target, None]]
+    result = dict(
+        raw,
+        piles=piles,
+        centers=check["centers"],
+        targets=check["targets"],
+        cover_only=True,
+        cover_cards=sources or legal,
+        edge_defence=True,
+        following_cover=True,
+        rescanned=True,
+        moves=visible_moves(sources or legal, piles, trump, "take"),
+    )
+    for key in ("follow_check", "edge_check", "rim_check", "button"):
+        result.pop(key, None)
+    result["report"] = report(result)
+    return result
+
+
+def _faint_hand(image, raw, first, expected, trump, discarded):
+    """Recheck a single lost corner. Memory constrains, never supplies, the read."""
+    if (
+        raw.get("issue") not in ("spacing", "hand")
+        or raw["action"] != "take"
+        or not first
+        or not first.get("uncertain")
+        or first.get("issue") not in ("spacing", "hand")
+        or not expected
+        or trump not in ("S", "H", "D", "C")
+        or raw["trump"] != trump
+        or not raw.get("piles")
+        or not any(b is None for a, b in raw["piles"])
+        or raw.get("attack_check")
+        or raw.get("cover_only")
+        or sum("?" not in c for c in raw["hand"]) != len(expected) - 1
+        or not {c for c in raw["hand"] if "?" not in c}.issubset(expected)
+        or not set(expected).union(*raw["piles"]).isdisjoint(discarded)
+    ):
+        return raw
+    reads = []
+    for mode, margin in ((cv.INTER_CUBIC, 16), (cv.INTER_AREA, 20)):
+        read = read_table(image, interpolation=mode, ink_margin=margin)
+        if (
+            not _compatible_read(raw, read, trump, expected, {})
+            or not _compatible_read(first, read, trump, expected, {})
+            or read["piles"] != raw["piles"]
+            or set(read["hand"]) != set(expected)
+            or not read.get("moves")
+        ):
+            return raw
+        reads.append(read)
+    if not _same_read(*reads):
+        return raw
+    return dict(reads[0], rescanned=True, faint_recheck=True)
+
+
 def recover_frame(
     image,
     raw,
@@ -1393,6 +1754,8 @@ def recover_frame(
     discarded=(),
     attacks=None,
     confirmed_pairs=(),
+    stalled=False,
+    last_cover=None,
 ):
     """Retry a blocked turn locally. These reads still count as ONE frame."""
     geometry = raw.get("attack_check")
@@ -1405,6 +1768,17 @@ def recover_frame(
         return raw
     if geometry and not suit_check and attacks:
         return raw
+    if last_cover and raw.get("follow_check") and image is not None and cv is not None:
+        return _follow_defence(image, raw, last_cover, trump, expected, discarded)
+    rim = raw.get("rim_check")
+    if rim and (
+        raw.get("action") != "take"
+        or raw.get("issue") != "transition"
+        or raw.get("trump") != trump
+        or not expected
+        or set(raw["hand"]) != set(expected)
+    ):
+        return raw
     if (
         cv is None
         or image is None
@@ -1412,7 +1786,7 @@ def recover_frame(
         or not raw.get("uncertain")
         or raw.get("action") not in ("lead", "done", "take", "pass", "unknown")
         or not raw.get("hand")
-        or (raw.get("issue") == "transition" and not raw.get("pair_check"))
+        or (raw.get("issue") == "transition" and not (raw.get("pair_check") or rim))
         or (raw.get("cover_only") and not raw.get("cover_slots"))
         or raw.get("throw_suits")
     ):
@@ -1433,6 +1807,9 @@ def recover_frame(
     # Area averaging can erase a narrow stroke. Read again from the original
     # RGB pixels with two different filters, without another VSPhone request.
     first = read_table(image, interpolation=cv.INTER_LINEAR, ink_margin=8)
+    if rim:
+        second = read_table(image, interpolation=cv.INTER_LANCZOS4, ink_margin=12)
+        return _rim_defence(raw, first, second, discarded)
     if pair_check:
         second = read_table(image, interpolation=cv.INTER_LANCZOS4, ink_margin=12)
         for read in (first, second):
@@ -1474,6 +1851,8 @@ def recover_frame(
         second = read_table(image, interpolation=cv.INTER_LANCZOS4, ink_margin=12)
         return _shared_cover(raw, first, second, trump, expected, discarded)
     if not _compatible_read(raw, first, trump, expected, attacks or {}):
+        if stalled:
+            return _faint_hand(image, raw, first, expected, trump, discarded)
         return raw
     visible = set(first["hand"]) | {c for pair in first["piles"] for c in pair if c}
     if not visible.isdisjoint(discarded):
@@ -1520,6 +1899,7 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         red[footer + 8 : footer + 82, x : x + 41].sum() < 70 for x in (301, 370, 438)
     ):
         return None
+    _remove_rim_flecks(white, footer)
     action = _button(red, footer)
     # Faint rank strokes can fall below the normal red/black thresholds.
     # Never loosen the colour requirements for the action button or toolbar.
@@ -1846,10 +2226,46 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         }
     if (
         action == "take"
-        and not board_ok
+        and transition
         and spaced
         and fan_ok
         and 3 <= len(piles) <= 6
+        and not missing
+        and not unknown
+        and piles[-1][1] == "??"
+        and trump in tuple(SUITS)
+        and isinstance(stock_empty, bool)
+        and len(set(cards)) == len(cards)
+        and _visible_sources(white, hand, footer) == cards
+    ):
+        follow = []
+        checked, valid = _piles(white[:end], board, follow=follow)
+        target = piles[-1][0]
+        if (
+            valid
+            and len(follow) == 1
+            and checked == [*piles[:-1], [target, None]]
+            and all(b and "?" not in b for _, b in piles[:-1])
+        ):
+            sx, sy = image.width / 486, image.height / frame.shape[0]
+            result["follow_check"] = {
+                "target": target,
+                "both": follow[0],
+                "centers": {
+                    c: [round((x + 14) * sx), round((y + 53) * sy)] for x, y, c in hand
+                },
+                "targets": {
+                    c: [round((x + 36) * sx), round((y + 60) * sy)]
+                    for x, y, c in board
+                    if c == target
+                },
+            }
+    if (
+        action == "take"
+        and not board_ok
+        and spaced
+        and fan_ok
+        and 2 <= len(piles) <= 6
         and not missing
         and not unknown
         and trump in tuple(SUITS)
@@ -1859,12 +2275,15 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         and any(x >= 350 for x, _, _ in board)
         and _visible_sources(white, hand, footer) == cards
     ):
-        checked, valid = _piles(white[:end], board, edge_defence=True)
+        rim_singles = [] if transition else None
+        checked, valid = _piles(
+            white[:end], board, edge_defence=True, rim_singles=rim_singles
+        )
         singles = [a for a, b in checked if not b]
         if valid and len(singles) == 1 and len(checked) == len(piles):
             target = singles[0]
             sx, sy = image.width / 486, image.height / frame.shape[0]
-            result["edge_check"] = {
+            result["rim_check" if rim_singles else "edge_check"] = {
                 "piles": checked,
                 "centers": {
                     c: [round((x + 14) * sx), round((y + 53) * sy)] for x, y, c in hand

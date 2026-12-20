@@ -223,6 +223,24 @@ class TableMemory:
         )
         self.own.sent(state, point, rejected=rejected, verified=verified)
         if not rejected:
+            # A spurious ?? after our previous cover must not erase the only
+            # evidence of the original fan. This never authorizes a retry.
+            drag = self.own.pending
+            if (
+                drag
+                and drag.target
+                and state.get("cover_only")
+                and drag.hand.count("??") == 1
+                and self.hand.expected
+                and set(self.hand.expected) == self.hand.confirmed
+                and drag.card in self.hand.expected
+            ):
+                observed = tuple(c for c in drag.hand if c != "??")
+                drag.matched_fan = set(
+                    observed
+                ) == self.hand.expected and observed == tuple(
+                    c for c in self.hand.order if c in self.hand.expected
+                )
             self.hand.played(state, point)
 
     def _endgame_pass(self, state, epoch):

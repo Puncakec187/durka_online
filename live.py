@@ -300,7 +300,7 @@ class Live:
             # offline until a positive status for this exact key comes back.
             for p in self.sql(
                 "SELECT id,key FROM phones WHERE job='farm' AND enabled=1 "
-                "AND started>0 AND guard=0 AND online=0"
+                "AND (started>0 OR stake>0) AND guard=0 AND online=0 AND oid=''"
             ):
                 pid = p["id"]
                 previous = self.refs.get(pid)

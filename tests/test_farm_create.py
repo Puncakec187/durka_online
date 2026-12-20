@@ -614,6 +614,24 @@ class FarmCreate(TestCase):
             self.tick((im, game))
         self.assertEqual(self.taps(), [lp.CREATE_TABLE, lp.READY, lp.READY])
 
+    def test_ready_waits_for_status_when_inventory_expires_before_dispatch(self):
+        self.tick(setup(), setup())
+        original = self.port._online
+
+        def offline():
+            self.db.sql("UPDATE phones SET online=0")
+            return original()
+
+        with patch.object(self.port, "_online", side_effect=offline):
+            self.tick(ready())
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE])
+        self.assertEqual(self.port.phase, "farm_waiting")
+        self.assertIsNone(self.db.phone(1)["started"])
+        self.assertFalse(self.db.phone(1)["guard"])
+        self.db.sql("UPDATE phones SET online=1")
+        self.tick(ready())
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE, lp.READY])
+
     def test_no_duplicate_after_lost_ready_ack(self):
         self.tick(setup(), setup())
         self.port.control.action.side_effect = TimeoutError

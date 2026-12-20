@@ -78,6 +78,30 @@ class FrameRecovery(TestCase):
                 )
                 self.assertEqual(raw["hand"][1], "?D")
 
+    def test_faint_corner_requires_stall_memory_and_two_local_reads(self):
+        opts = {"stalled": True, "trump": "D", "expected": {"7S", "7D", "7H"}}
+        im = photo(tone=158)
+        raw = tv.read_table(im)
+        self.assertEqual(raw["hand"], ["7S", "7H"])
+        fixed = tv.recover_frame(im, raw, **opts)
+        self.assertTrue(fixed.get("faint_recheck"))
+        self.assertEqual(fixed["hand"], self.clean["hand"])
+        self.assertEqual(
+            turns.turn(fixed), (*fixed["centers"]["7D"], *fixed["targets"]["AH"])
+        )
+        for conflict in (
+            {"stalled": False},
+            {"expected": None},
+            {"trump": "S"},
+            {"expected": {"7S", "8D", "7H"}},
+            {"discarded": {"7D"}},
+            {"discarded": {"AH"}},
+        ):
+            self.assertIs(tv.recover_frame(im, raw, **{**opts, **conflict}), raw)
+        faint = photo(tone=152)
+        unknown = tv.read_table(faint)
+        self.assertIs(tv.recover_frame(faint, unknown, **opts), unknown)
+
     def test_retry_respects_confirmed_hand_and_discards(self):
         for restriction in (
             {"discarded": {"7D"}},
