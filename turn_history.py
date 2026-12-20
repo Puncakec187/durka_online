@@ -153,7 +153,7 @@ class BoardMemory:
         partial = geometry and state.get("uncertain")
         if partial:
             if (self.hand and tuple(state["hand"]) != self.hand) or any(
-                "?" in a for a, _ in state["piles"]
+                "?" in a or b == "??" for a, b in state["piles"]
             ):
                 return
         elif not _clean(state):
@@ -179,6 +179,14 @@ class BoardMemory:
         direct.update(
             b for a, b in current.items() if b and a in direct and b not in inferred
         )
+        # A visible cover remains independent evidence even when its lower
+        # corner is hidden. Do not count the inferred attack as another read.
+        if role == "defend" and state.get("restored_table"):
+            direct.update(
+                b
+                for a, b in current.items()
+                if b and a in self.confirmed and a in inferred and b not in inferred
+            )
         self.confirmed.update(self.seen & direct)
         self.seen = direct
         self.layout = current
@@ -260,6 +268,31 @@ class BoardMemory:
             and all(x == "?" or x == y for x, y in zip(code, old))
         )
 
+    def _covered_attack(self, cover, drag, hand):
+        """Match a visible cover to the exact attack in this bout, not its slot."""
+        if self.role != "defend" or not cover or "?" in cover:
+            return None
+        if (
+            drag
+            and drag.target
+            and drag.card == cover
+            and drag.action == "take"
+            and drag.can_replan
+            and drag.verified
+            and not drag.rejected
+            and drag.target in self.confirmed
+            and drag.target in self.layout
+            and self.layout[drag.target] in (None, cover)
+            and (drag.target, None) in drag.piles
+            and drag.empty == self.empty
+            and tuple(c for c in drag.hand if c != cover) == hand
+        ):
+            return drag.target
+        matches = [
+            a for a, b in self.layout.items() if b == cover and {a, b} <= self.confirmed
+        ]
+        return matches[0] if len(matches) == 1 else None
+
     def _restore(self, state, geometry, drag, discarded):
         hand = tuple(state["hand"])
         if not self.confirmed or set(hand) != set(geometry["centers"]):
@@ -278,7 +311,12 @@ class BoardMemory:
         fixed, restored, targets = [], [], {}
         for attack, cover in state["piles"]:
             a, b = attack, cover
-            if "?" in attack:
+            if attack == "??":
+                a = self._covered_attack(cover, drag, hand)
+                if not a:
+                    return
+                restored.append(a)
+            elif "?" in attack:
                 options = [
                     c
                     for c, prev in self.layout.items()
@@ -290,7 +328,12 @@ class BoardMemory:
                     return
                 a = options[0]
                 restored.append(a)
-            if cover and "?" in cover:
+            if cover == "??" and self.role == "defend":
+                b = self.layout.get(a)
+                if not b or not {a, b} <= self.confirmed:
+                    return
+                restored.append(b)
+            elif cover and "?" in cover:
                 b = self.layout.get(a)
                 if not self._matches(cover, b, geometry):
                     return
@@ -317,6 +360,10 @@ class BoardMemory:
                 return
             if any(current[a] for a in added):
                 return
+            if any("??" in pair for pair in state["piles"]):
+                ranks = {c[0] for a, b in fixed if a not in added for c in (a, b) if c}
+                if any(a[0] not in ranks for a in added):
+                    return
         trump = state["trump"]
         if (
             not _clean({**state, "uncertain": False, "piles": fixed})
@@ -326,6 +373,9 @@ class BoardMemory:
             return
         for key in ("issue", "attack_check", "throw_suits", "pass_check"):
             state.pop(key, None)
+        if state.get("isolated_defence"):
+            for key in ("isolated_defence", "cover_only", "cover_cards"):
+                state.pop(key, None)
         state.update(
             piles=fixed,
             restored_table=restored,

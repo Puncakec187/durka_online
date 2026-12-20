@@ -439,6 +439,8 @@ def throw_in(options, hand, trump, empty, taking, *, piles=(), discarded=()):
         and (taking or card[0] not in "678" or sum(c[1] == trump for c in hand) < 3)
     ):
         return None
+    if empty is True and len(hand) == 1:
+        return card
     table = tuple(c for pair in piles for c in pair if c)
     if empty is True and discarded and table:
         them = PACK.difference(discarded, hand, table)
@@ -498,7 +500,7 @@ def _continuations(
 
     def value(a, b):
         if not a or not b:
-            return 100 * (int(not a) - int(not b))
+            return 100 if not a else -100
         edge = sum(cost[c] - 13 for c in a) - sum(cost[c] - 13 for c in b)
         return max(-90, min(90, edge))
 
@@ -508,7 +510,7 @@ def _continuations(
         budget -= 1
         if budget < 0:
             raise _SearchLimit
-        if not laid and (not a or not b or not depth):
+        if not a or not b or (not laid and not depth):
             return value(a, b)
         ranks = {c[0] for c in laid}
         available = (
@@ -604,7 +606,7 @@ def _late_scores(
 
     def finish(a, b, laid, took):
         if not a:
-            return 1 if took or b else 0
+            return 1
         if took:
             return play(a, b | laid, frozenset(), min(6, len(b) + len(laid)), False)
         if not b:
@@ -696,7 +698,7 @@ def _projection(us, them, trump, first, paired=False, covered=()):
         if took:
             b.extend(table)
         if not a or not b:
-            score = int(not a) - int(not b)
+            score = 1 if not a else -1
             return score if ours else -score
         if not took:
             a, b = b, a
@@ -741,27 +743,37 @@ def plan(
         options = hand
         default = opening(hand, trump, empty, discarded, known)
     else:
-        # A rank already on the table adds no new throw-in opportunity.
-        # Each copy in sight also reduces the number an opponent can hold.
-        # Keep suit priority and known unanswerable replies ahead of this
-        # heuristic. Do not apply it to a partially observed stock.
-        ranks = ""
-        on_table = set()
+        # A new rank lets the attacker shed matching plain cards. During
+        # the draw, an opponent is less likely to spend a trump this way.
+        # Give extra weight to cards we actually saw them pick up.
+        pressure = {}
         if empty is False and len(options) > 1:
-            ranks = "".join(c[0] for c in set(discarded).union(hand, defending))
+            seen = set(discarded).union(hand, defending)
             on_table = {c[0] for c in defending}
+            for rank in {c[0] for c in options} - on_table:
+                pressure[rank] = sum(
+                    4 if rank + suit in known else 1
+                    for suit in SUITS
+                    if suit != trump and rank + suit not in seen
+                )
 
         default = min(
             options,
             key=lambda c: (
                 c[1] == trump,
                 _threats(hand, c, trump, defending, known) if known else 0,
-                10 * RANKS.index(c[0]) - 21 * (ranks.count(c[0]) + (c[0] in on_table)),
+                10 * RANKS.index(c[0]) + 38 * pressure.get(c[0], 0),
             ),
         )
-    if empty is False and len(discarded) >= 18 and len(hand) <= 9 and len(options) > 1:
-        # With a few cards left to draw, account for who gets the bottom
-        # trump. Never substitute a simulated card for a legal move.
+    if (
+        not defending
+        and empty is False
+        and len(discarded) >= 10
+        and len(hand) <= 9
+        and len(options) > 1
+    ):
+        # Compare leads on identical deals. For a defence, prefer the direct
+        # assessment of legal replies over a guessed stock and table.
         values = draw_phase.advance(
             tuple(hand),
             trump,
@@ -771,9 +783,9 @@ def plan(
             tuple(options),
         )
         if values:
-            return max(zip(options, values), key=lambda cv: cv[1] + (cv[0] == default))[
-                0
-            ]
+            return max(
+                zip(options, values), key=lambda cv: cv[1] + 2 * (cv[0] == default)
+            )[0]
     if not empty or not discarded or (len(options) < 2 and not allow_take):
         return default
     unknown = sorted(
@@ -788,7 +800,7 @@ def plan(
         hand, unknown, trump, choices, defending, defending=bool(defending)
     )
     if results:
-        # A tie never justifies a voluntary pickup.
+        # Equal move scores do not justify a voluntary pickup.
         best = max(results.values())
         winners = [c for c in options if results[c] == best]
         if not winners:

@@ -94,6 +94,10 @@ def duel(seed, left, right, *, limit=180):
             if piles and not any(c and c[0] == card[0] for pair in piles for c in pair):
                 raise AssertionError("Wrong rank on throw-in")
             a.remove(card)
+            # Stock is exhausted. The attack ends the game immediately,
+            # even if a defender still has a legal reply.
+            if not deck and not a:
+                return 1 if attacker == 0 else -1
             piles.append([card, None])
             if not took:
                 cover = decide(players[defender], b, trump, piles, not deck, "take")
@@ -103,6 +107,8 @@ def duel(seed, left, right, *, limit=180):
                     if not beats(cover, card, trump):
                         raise AssertionError("Illegal cover")
                     b.remove(cover)
+                    if not deck and not b:
+                        return 1 if defender == 0 else -1
                     piles[-1][1] = cover
                     if isinstance(players[defender], TableMemory):
                         players[defender].observe(
@@ -124,14 +130,14 @@ def duel(seed, left, right, *, limit=180):
             while deck and len(hand) < 6:
                 hand.append(deck.pop())
         if not hands[0] or not hands[1]:
-            return int(not hands[0]) - int(not hands[1])
+            return 1 if not hands[0] else -1
     return None
 
 
 def compare(count=1000, start=100000):
     for opponent in ("previous", "careful", "pairs"):
         for candidate in ("previous", "live"):
-            outcomes = {1: 0, 0: 0, -1: 0, None: 0}
+            outcomes = {1: 0, -1: 0, None: 0}
             for seed in range(start, start + count):
                 for reverse in (False, True):
                     pair = (opponent, candidate) if reverse else (candidate, opponent)
@@ -142,7 +148,7 @@ def compare(count=1000, start=100000):
             print(
                 opponent,
                 candidate,
-                "W/D/L/timeout",
+                "W/L/timeout",
                 *outcomes.values(),
                 f"wins={outcomes[1] / (2 * count):.2%}",
                 flush=True,

@@ -41,9 +41,10 @@ class Tactics(TestCase):
             strategy.plan(hand, "H", None, out), strategy.opening(hand, "H", None, out)
         )
 
-    def test_final_card_win_draw_and_pickup_are_distinct(self):
+    def test_final_attack_wins_before_a_cover_or_pickup(self):
         evaluate = strategy._continuations
-        self.assertEqual(evaluate(["7C"], ["8C"], "H", ["7C"]), {"7C": 0})
+        self.assertEqual(evaluate(["7C"], ["8C"], "H", ["7C"]), {"7C": 100})
+        self.assertEqual(evaluate(["7C", "9S"], ["8C"], "H", ["7C"]), {"7C": -100})
         self.assertEqual(evaluate(["7C"], ["6C"], "H", ["7C"]), {"7C": 100})
         self.assertEqual(
             evaluate(["7C"], ["8C"], "H", ["7C"], ("7S",), taking=True, room=1),

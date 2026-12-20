@@ -1343,6 +1343,24 @@ def _suspect_cover(hand, piles, trump):
     return partial, allowed, card
 
 
+def _covered_indices(white, board, piles, trump):
+    """Keep overlap evidence for history, never expose an invisible target."""
+    if (
+        not 2 <= len(piles) <= 6
+        or not any("??" in pair for pair in piles)
+        or not any(b is None for _, b in piles)
+        or any("?" in c for _, _, c in board)
+        or any(a == "??" and not b for a, b in piles)
+        or any(b and "??" not in (a, b) and not beats(b, a, trump) for a, b in piles)
+    ):
+        return False
+    checked, valid = _piles(white, board, allow_overlap=True)
+    faces = [c for pair in piles for c in pair if c and c != "??"]
+    return (
+        valid and checked == piles and sorted(faces) == sorted(c for _, _, c in board)
+    )
+
+
 def _separate_defence(white, board, piles, cards, trump):
     """Only direct drags onto isolated singles beside one ambiguous outline."""
     if (
@@ -2475,6 +2493,20 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
             if c.endswith("?")
         )
     )
+    if (
+        action == "take"
+        and not complete
+        and not transition
+        and trump in tuple(SUITS)
+        and isinstance(stock_empty, bool)
+        and spaced
+        and fan_ok
+        and len(known) == len(set(known))
+        and all("?" not in c for c in cards)
+        and _covered_indices(white[:end], board, piles, trump)
+        and _visible_sources(white, hand, footer) == cards
+    ):
+        history_check = True
     board_ok = complete and not unknown
     complete = board_ok and fan_ok
     missing = [c for c in cards if "?" in c]
