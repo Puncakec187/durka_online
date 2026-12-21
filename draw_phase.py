@@ -133,7 +133,9 @@ def _ending_logit(a, b, trumps, same, covers, prices, plain_suits):
 
 
 @lru_cache(maxsize=384)
-def advance(hand, trump, discarded, known, defending, options, throwing=()):
+def advance(
+    hand, trump, discarded, known, defending, options, throwing=(), *, held=None
+):
     """Sample identical possible draws for each move, reserving a bottom trump."""
     # A seed independent of the deal keeps two verification frames identical.
     n = 32
@@ -145,14 +147,16 @@ def advance(hand, trump, discarded, known, defending, options, throwing=()):
     ):
         return ()
     available = sorted(PACK.difference(hand, discarded, table))
+    if not set(known).issubset(available):
+        return ()
     unknown = [c for c in available if c not in known]
     bottom = [c for c in unknown if c[1] == trump]
     # The opponent is normally holding six at the start of the bout.
     # After a pickup this is an estimate, never a proof of card ownership.
     used = (len(defending) + 1) // 2 if defending else len(throwing) - unanswered
-    held = max(len(known), 6 - used)
+    held = max(len(known), 6 - used, held or 0)
     count = len(available) - held
-    if not bottom or not 1 <= count <= 14:
+    if not bottom or not 1 <= count <= 20:
         return ()
     bit, same, covers, prices = INDEX[trump]
     trumps = sum(bit[r + trump] for r in RANKS)

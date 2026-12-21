@@ -8,7 +8,7 @@ from html import escape
 
 import phone_setup
 import services
-from live import now
+from live import link_claim, now
 from live_art import amount, dashboard
 from live_market import LOTS, STAKES, draft
 from tg_panel import private_owner
@@ -724,8 +724,9 @@ class Panel:
                 if key == "chat":
                     db.set("delivery", False)
                 return self.render("farm" if key == "farm" else "menu")
-            if key == "farm" and not db.one(
-                "SELECT 1 FROM phones WHERE online=1 AND enabled=1 AND guard=0"
+            if key == "farm" and not any(
+                not q["guard"] or link_claim(q)
+                for q in db.sql("SELECT * FROM phones WHERE online=1 AND enabled=1")
             ):
                 return self.render(
                     "phones", "Сначала включите хотя бы один доступный телефон."

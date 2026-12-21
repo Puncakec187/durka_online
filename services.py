@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from html.parser import HTMLParser
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 
 import tg_panel
 import vsphone
@@ -52,7 +52,7 @@ def fetch(url, headers, body=None, timeout=15):
             if len(payload) > 4_000_000:
                 raise ExternalError("Слишком большой ответ сервиса")
             return payload.decode("utf-8")
-    except (OSError, ValueError, IncompleteRead) as err:
+    except (OSError, ValueError, HTTPException) as err:
         code = getattr(err, "code", None)
         if (
             isinstance(err, urllib.error.URLError)
@@ -81,12 +81,14 @@ def fetch(url, headers, body=None, timeout=15):
                 ):
                     raise UnchangedMessage() from None
         transient = code in (408, 429, 500, 502, 503, 504) or (
-            code is None and isinstance(err, (OSError, IncompleteRead))
+            code is None and isinstance(err, (OSError, HTTPException, UnicodeDecodeError))
         )
         error = TemporaryError if transient else ExternalError
-        raise error(
+        failure = error(
             "Проверьте подключение и ключи." + (f" HTTP {code}" if code else "")
-        ) from None
+        )
+        failure.status_code = code
+        raise failure from None
 
 
 def signed(secret, key, path, body, ts):
@@ -142,9 +144,12 @@ def vs_request(path, params=None):
         code = str(response.get("code"))
         if code == "429" and not response.get("data") and not response.get("taskId"):
             raise RateLimited("VSPhone отклонил запрос · 429")
-        if code in ("408", "429", "500", "502", "503", "504"):
-            raise TemporaryError("VSPhone временно недоступен")
-        raise ExternalError("VSPhone отклонил запрос" + (" · " + code if code.isdigit() else ""))
+        if code in ("None", "", "408", "429", "500", "502", "503", "504"):
+            failure = TemporaryError("VSPhone временно недоступен")
+        else:
+            failure = ExternalError("VSPhone отклонил запрос" + (" · " + code if code.isdigit() else ""))
+        failure.status_code = int(code) if code.isdecimal() and len(code) <= 8 else None
+        raise failure
     return response["data"]
 
 

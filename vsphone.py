@@ -44,6 +44,10 @@ class PhoneError(Exception):
     """Safe message for the local dashboard."""
 
 
+class InvalidPreview(PhoneError):
+    """The preview endpoint returned a payload that is not a usable image."""
+
+
 class UnsupportedScreen(PhoneError):
     """Local recognition cannot use this screen orientation or shape."""
 
@@ -182,9 +186,9 @@ def image_info(data):
         if not kind:
             if not data.endswith(b"\xff\xd9"):
                 raise Temporary("Получен неполный JPEG.")
-            raise PhoneError("Не удалось прочитать размер кадра.")
+            raise InvalidPreview("Не удалось прочитать размер кадра.")
     else:
-        raise PhoneError("VSPhone не прислал изображение экрана.")
+        raise InvalidPreview("VSPhone не прислал изображение экрана.")
     if not (1 <= width <= 8192 and 1 <= height <= 8192 and width * height <= 18_000_000):
         raise PhoneError("Неожиданный размер кадра.")
     return kind, width, height
@@ -387,21 +391,20 @@ class Controller:
         s.pop("frame", None)
         code = s["code"]
         if s.get("preview_until", 0) <= time.time() or not s.get("preview"):
-            result = one(
-                self.request(
-                    "getLongGenerateUrl",
-                    {
-                        "padCodes": [code],
-                        "format": "jpg",
-                        "quality": 80,
-                    },
-                ),
-                code,
+            rows = self.request(
+                "getLongGenerateUrl",
+                {"padCodes": [code], "format": "jpg", "quality": 80},
             )
+            if not rows or (isinstance(rows, list) and len(rows) == 1 and not isinstance(rows[0], dict)):
+                raise Temporary("VSPhone не вернул данные кадра.")
+            result = one(rows, code)
             if not result.get("url") or result.get("success") is not True:
                 raise Temporary("Экран пока недоступен. Повторите запрос позже.")
+            try:
+                until = int(result.get("expireAt") or 0)
+            except (TypeError, ValueError, OverflowError):
+                raise Temporary("Не прочитан срок действия кадра.") from None
             s["preview"] = result["url"]
-            until = int(result.get("expireAt") or 0)
             s["preview_until"] = min(
                 time.time() + 180, (until / 1000 if until > 10**11 else until) - 10
             )
@@ -516,14 +519,18 @@ class Controller:
             raise Temporary("Нет подтверждения от VSPhone. Сверьте экран.")
         if isinstance(result, dict):
             result = [result]
-        if not isinstance(result, list) or not result:
-            raise PhoneError("Нет подтверждения от VSPhone. Обновите экран.")
+        if not isinstance(result, list) or not result or any(not isinstance(item, dict) for item in result):
+            raise Temporary("Нет подтверждения от VSPhone. Обновите экран.")
+        # Never treat a different device as a dropped receipt.
+        if any(item.get("padCode") != code for item in result):
+            raise PhoneError("Не удалось подтвердить выбранный телефон.")
         tasks = set()
         for item in result:
             task = str(item.get("taskId") or "")
+            if not task and str(item.get("taskStatus")) != "-1" and method == "simulateTouch":
+                raise Temporary("Нет номера команды. Сверьте экран.")
             if (
-                item.get("padCode") != code
-                or (method == "durakPlayPage" and str(item.get("vmStatus", 1)) == "0")
+                (method == "durakPlayPage" and str(item.get("vmStatus", 1)) == "0")
                 or not task.isdecimal()
                 or int(task) <= 0
                 or str(item.get("taskStatus")) == "-1"
@@ -541,9 +548,9 @@ class Controller:
             del s["task"]
             return {"pending": False, "done": False, "uncertain": True, "message": "Нет подтверждения. Сверьте экран."}
         rows = self.request("padTaskDetail", {"taskIds": sorted(tasks)})
-        if rows is None:
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise Temporary("Нет ответа о состоянии команды.")
-        if not isinstance(rows, list) or any(row.get("padCode") != s["code"] for row in rows):
+        if any(row.get("padCode") != s["code"] for row in rows):
             raise PhoneError("Не удалось подтвердить выбранный телефон.")
         statuses = {str(r.get("taskId")): str(r.get("taskStatus")) for r in rows}
         expected = set(map(str, tasks))

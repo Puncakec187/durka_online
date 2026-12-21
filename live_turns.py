@@ -429,6 +429,7 @@ def _defence(state):
                 options=options,
                 defending=tuple(c for pair in pairs for c in pair if c),
                 known=state.get("opponent_known", ()) if len(attacks) == 1 else (),
+                held=state.get("opponent_count") if len(attacks) == 1 else None,
                 allow_take=can_take and state.get("stock_empty") is True,
             )
             if card is None and can_take:
@@ -517,6 +518,8 @@ def _throw_in(state):
         state["action"] == "pass",
         piles=piles,
         discarded=state.get("discarded", ()),
+        known=state.get("opponent_known", ()),
+        held=state.get("opponent_count"),
     )
     if card is None:
         return tuple(state["button"]) if state.get("button") else None
@@ -929,6 +932,7 @@ def turn(state):
             state.get("stock_empty"),
             state.get("discarded", ()),
             known=state.get("opponent_known", ()),
+            held=state.get("opponent_count"),
         )
         if card == state.get("rejected_card"):
             choices = [

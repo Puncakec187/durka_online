@@ -7,6 +7,7 @@ import time
 
 from PIL import ImageChops, ImageStat
 
+import farm_dialog
 import live_turns as vision
 import phone_link
 import phone_setup
@@ -16,7 +17,10 @@ import strategy
 import table_view
 import vsphone
 from cards import beats
-from live import clear_unplayed, identifier, norm, now
+from live import (
+    LINK_STOP, RECHECK_DEAL, RECHECK_LINK, RECHECK_TIMEOUT, clear_unplayed,
+    error_tag, farm_payout, identifier, link_claim, norm, now,
+)
 
 BALANCE_INTERVAL = 60
 READ_WARNING_SECONDS = 4
@@ -211,6 +215,12 @@ class Port:
     _create_owner = None
     _skipped_opponent = False
     _inventory_retry = 0.0
+    _notice = None
+    _notice_sent = 0.0
+    _notice_owner = None
+    _broken_reads = 0
+    _invalid_previews = 0
+    _preview_log_at = 0.0
 
     def __init__(self, db, pid, code):
         if identifier(code) != db.phone(pid)["key"]:
@@ -275,6 +285,10 @@ class Port:
             self._setup_wait = self._check_create_at = None
             self._create_owner = None
             self._setup_retry_at = 0
+            self._notice = None
+            self._notice_owner = None
+            self._notice_sent = self._broken_reads = self._preview_log_at = 0
+            self._invalid_previews = 0
             self._clear_stall("reset")
             self.saw_hand = False
             self.profile_sent = False
@@ -319,13 +333,14 @@ class Port:
             or p["job"] != "farm"
             or p["oid"]
             or not p["started"]
-            or (self.deadline and now() > self.deadline)
         ):
             raise Check("Партия остановлена или телефон изменился")
         match = (p["started"], p["stake"], p["baseline"], p["opponent"])
         if self.match is not None and self.match != match:
             raise Check("Партия изменилась во время восстановления")
         self.match = match
+        if self.deadline and now() > self.deadline:
+            self._begin_link_check(p, RECHECK_TIMEOUT)
         fresh = p["online"] and now() - self.db.info["vs"] <= 100
         if not fresh and time.monotonic() >= self._inventory_retry:
             self._inventory_retry = time.monotonic() + 5
@@ -343,15 +358,39 @@ class Port:
             )
         self._recover_connection()
 
+    def _fresh_capture(self):
+        try:
+            frame = self._capture()
+        except (vsphone.InvalidPreview, *phone_link.NETWORK) as exc:
+            # Even a failed preview GET may invalidate the signed URL. Do
+            # not reuse the socket or receipt on the next read. Keep tasks.
+            self._notice = None
+            self.s.pop("frame", None)
+            self.s.pop("preview", None)
+            self.control.preview.close()
+            if time.monotonic() >= self._preview_log_at:
+                self._preview_log_at = time.monotonic() + 30
+                self._link_event("чтение кадра · " + error_tag(exc))
+            if isinstance(exc, vsphone.InvalidPreview):
+                # Only a new signed URL for this farm may be tried. Do not
+                # convert a persistently invalid response into an infinite retry.
+                self._invalid_previews += 1
+                p = self.db.phone(self.pid)
+                if self._invalid_previews <= 2 and p["job"] in ("", "farm") and not p["oid"]:
+                    raise vsphone.Temporary("Проверяю новый адрес кадра") from exc
+            raise
+        self._invalid_previews = 0
+        return frame
+
     def capture(self):
         p = self.db.phone(self.pid)
         if p["job"] == "farm" and p["started"] and p["enabled"] and not p["guard"]:
-            return self.link.read(self._capture)
+            return self.link.read(self._fresh_capture)
         # A dropped preview before the deal is not a failed command. Only
         # retry a read, never an action, and only on the same live device.
         for delay in (0.65, 1.3, None):
             try:
-                return self._capture()
+                return self._fresh_capture()
             except phone_link.NETWORK as exc:
                 if (
                     not phone_link.classify(exc)[0]
@@ -388,6 +427,7 @@ class Port:
                 or self.phase
                 in (
                     "return_balance",
+                    "link_check",
                     "verify_deal",
                     "farm_waiting",
                     "await_deal",
@@ -515,6 +555,9 @@ class Port:
             or now() - db.info["vs"] > 100
         ):
             return False
+        if db.info.get("vs_error") and not (kind == "farm" and p["started"]):
+            # Don't begin a new assignment on a cached inventory.
+            return False
         if kind == "reconcile":
             # Only Profile after leaving our unstarted table, never Ready.
             return bool(
@@ -562,7 +605,10 @@ class Port:
             "await_deal",
             "playing",
             "return_balance",
+            "link_check",
         )
+        if self.phase == "link_check" and (kind != "farm" or point != PROFILE_TAB):
+            raise Check("После обрыва доступна только сверка профиля")
         delay = self.control.last_action + 2.22 - time.monotonic()
         if delay > 0:
             time.sleep(delay)
@@ -571,6 +617,9 @@ class Port:
             if delay > 0:
                 time.sleep(delay)
         online = not active or self._online()
+        if self.phase == "link_check" and point != PROFILE_TAB:
+            # The deadline may have expired during rate limiting.
+            return False
         stale = active and time.monotonic() - self.last > 6
         if active and (
             not online
@@ -593,7 +642,7 @@ class Port:
                     else "стол изменился при сверке"
                 )
                 return
-            if self.phase == "return_balance":
+            if self.phase in ("return_balance", "link_check"):
                 # Nothing was sent. Never repeat Back. The profile can be
                 # requested from a newly verified lobby on the next tick.
                 if point == PROFILE_TAB:
@@ -618,6 +667,10 @@ class Port:
                 and point == CREATE_TABLE
             ):
                 return False
+            # Defer setup if a shared inventory request just failed. No gesture
+            # has been dispatched, so a fresh screen can be evaluated later.
+            if kind in ("farm", "balance") and not active and self.db.info.get("vs_error"):
+                return False
             # Inventory may have changed between the frame and dispatch checks.
             if (
                 active
@@ -629,7 +682,7 @@ class Port:
             if (
                 point
                 and active
-                and self.phase in ("playing", "return_balance")
+                and self.phase in ("playing", "return_balance", "link_check")
                 and not self._online()
             ):
                 if self.phase == "playing":
@@ -648,7 +701,7 @@ class Port:
         if kind == "farm" and self.phase == "await_deal":
             # A soft pause finishes a dealt game, but cannot start a new one.
             cfg, p = self.db.config(), self.db.phone(self.pid)
-            if not cfg["farm"] or not self.stake_allowed(cfg, p, p["stake"]):
+            if self.db.info.get("vs_error") or not cfg["farm"] or not self.stake_allowed(cfg, p, p["stake"]):
                 if point == READY:
                     return False
                 raise Check("Фарм остановлен до готовности · проверьте стол")
@@ -774,12 +827,12 @@ class Port:
             and not self.saw_hand
         )
 
-    def _send_setup(self, data, point):
+    def _send_setup(self, data, point, *, label=None):
         """Only send once. Before Ready there is no started match for Link._online."""
         p = self.db.phone(self.pid)
         if self._setup_wait or p["oid"] or p["job"] not in ("", "farm"):
             raise Check("Изменилось задание при настройке стола")
-        label = {
+        label = label or {
             (BACK,): "выход до раздачи",
             SETUP_TAB: "настройки стола",
             PROFILE_TAB: "профиль",
@@ -847,7 +900,11 @@ class Port:
                 f"Телефон {p['display_number']} · VSPhone · {label} · {result} · {elapsed} с"
             )
             self.status("Сверяю экран после переподключения")
-            if self.phase == "farm_waiting":
+            if label == "закрытие уведомления":
+                # A missing receipt is not a reason to resend the old tap.
+                # Require two new matching observations after the cooldown.
+                self._notice_sent = time.monotonic()
+            elif self.phase == "farm_waiting":
                 # Keep the original reservation. Never press Create again on
                 # a stale setup frame, even when the response was lost.
                 self._check_create_at = max(start + 45, time.monotonic() + 6)
@@ -893,6 +950,7 @@ class Port:
             self.status("Сверяю баланс в профиле")
             if self.phase == "return_balance":
                 self.profile_sent = True
+                self._profile_retry = time.monotonic() + 8
             self.act(fresh, PROFILE_TAB, kind)
 
     def leave_finished_table(self, frame):
@@ -959,6 +1017,7 @@ class Port:
             return True
         if self.phase == "verify_deal" and not (
             0 < self._profile_retry <= time.monotonic()
+            or (self.deadline and now() > self.deadline)
         ):
             return True
         kind = "farm" if p["started"] else "reconcile"
@@ -1178,6 +1237,9 @@ class Port:
             re.search(r"реванш|сыграть ещё|результат партии", w["s"], re.IGNORECASE)
             for w in words
         ):
+            if replacement and p["started"]:
+                self._begin_link_check(p, RECHECK_DEAL)
+                return
             raise Check("На экране реванш · проверьте стол")
         button, active = vision.ready_button(im, words, game)
         if not button:
@@ -1684,12 +1746,139 @@ class Port:
             self.deadline = now() + 65
             self.act(f, who, kind)
 
+    def _begin_link_check(self, p, reason=RECHECK_LINK):
+        """Keep the original reservation until the profile proves the outcome.
+
+        No Ready, Back or Create is permitted here. A 'ready' screen can be
+        the rematch, and the same stake may still be awaiting settlement.
+        """
+        owner = self.db.reset_identity(p)
+        if self.phase == "link_check":
+            if self._link_owner != owner:
+                raise Check("Задание изменилось при сверке")
+            self.deadline = 0
+            return
+        self._clear_stall("reconcile")
+        self.phase = "link_check"
+        self._link_owner = owner
+        self._check_reason = reason
+        self._notice = self.ready_candidate = None
+        self._check_balance = None
+        self.profile_sent = False
+        self._profile_retry = 0
+        self.deadline = 0
+        self.status(reason)
+        self.db.log(f"Телефон {p['display_number']} · {reason} · старт {p['started']}")
+
+    def resume_old_link(self):
+        """One-time recovery for the old generic error after the owner enables farm."""
+        db = self.db
+        with db.lock:
+            p = db.phone(self.pid)
+            if (
+                not link_claim(p) or not db.config()["farm"] or db.halt
+                or (self.stop and self.stop.is_set()) or db.info.get("vs_error")
+                or db.refs.get(self.pid) != self.code or p["key"] != identifier(self.code)
+                or "task" in self.s or self._setup_wait or not db.reset_token(p)
+            ):
+                return
+            reason = RECHECK_LINK if p["status"] in (LINK_STOP, RECHECK_LINK) else RECHECK_DEAL
+            db.sql("UPDATE phones SET guard=0,status=? WHERE id=?", (reason, self.pid))
+            self._begin_link_check(p, reason)
+
+    def _check_link_result(self, im, g, p):
+        db = self.db
+        if db.reset_identity(p) != self._link_owner:
+            raise Check("Задание изменилось при сверке")
+        if (
+            self._setup_wait or self._recovery is not None or "task" in self.s
+            or (self.stop and self.stop.is_set()) or not self.allowed("farm")
+            or db.info.get("vs_error")
+        ):
+            return
+        phase = g["phase"]
+        if phase != "profile":
+            self._check_balance = None
+        if phase in ("open", "setup") and time.monotonic() >= self._profile_retry:
+            if phase == "open":
+                fresh = self.profile_frame(im, "farm")
+            else:
+                fresh, _, second = self.read()
+                if second["phase"] != "setup":
+                    return
+            if fresh and db.reset_identity(db.phone(self.pid)) == self._link_owner:
+                self._profile_retry = time.monotonic() + 8
+                self.act(fresh, PROFILE_TAB, "farm")
+            return
+        if phase != "profile" or _counters(g) is None:
+            return
+
+        # read() already required two equal profile frames. If the balance
+        # can still be settling, poll it again before archiving an ambiguity.
+        if g["credits"] != p["balance"] or p["baseline"] is None:
+            return
+        delta = g["credits"] - p["baseline"]
+        if abs(delta) > p["stake"]:
+            if self._check_balance is None or self._check_balance[0] != delta:
+                self._check_balance = (delta, time.monotonic())
+                self.status("Изменение больше ставки · перепроверяю баланс")
+            elif time.monotonic() - self._check_balance[1] >= 15:
+                raise Check("Изменение баланса превышает ставку · проверьте профиль")
+            return
+        if not farm_payout(delta, p["stake"]):
+            if self._check_balance is None or self._check_balance[0] != delta:
+                self._check_balance = (delta, time.monotonic())
+            if time.monotonic() - self._check_balance[1] < 5:
+                return
+
+        if not db.reconcile_link(self.pid, self._link_owner, self._check_reason):
+            raise Check("Изменились условия сверки · проверьте профиль")
+        self._profile_retry = self.deadline = self.retry_after = self.unplayed = 0
+        self.phase = ""
+        self._link_owner = self._create_owner = self.net = self.match = self.last_move = None
+        self._check_create_at = self._notice_owner = self._check_balance = None
+        self.last_move_at = 0
+        self._skipped_opponent = self.saw_hand = self.profile_sent = False
+        self.link = phone_link.Link(self._online, self.status, self._link_event)
+        self.memory = strategy.TableMemory()
+
+    def _read_tick(self):
+        # Retry only the observation stage. Stale move/creation attempts must
+        # never be replayed as a side effect of retrying an entire tick.
+        try:
+            result = self.read()
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+            p = self.db.phone(self.pid)
+            if (
+                isinstance(exc, phone_link.NETWORK)
+                or not p or p["oid"] or p["job"] not in ("farm", "")
+                or p["guard"] or not p["enabled"] or self.db.halt
+                or not (self._recovery is not None or self.link.interrupted
+                        or self.db.info.get("vs_error") or self._broken_reads)
+                or self._broken_reads >= 3
+            ):
+                raise
+            self._broken_reads += 1
+            self._link_event(f"повтор чтения {self._broken_reads} · {error_tag(exc)}")
+            self._notice = None
+            self.s.pop("frame", None)
+            self.s.pop("preview", None)
+            self.control.preview.close()
+            self.db.refresh.set()
+            if p["started"]:
+                self._recover_connection()
+            self._setup_retry_at = time.monotonic() + self._broken_reads
+            return None
+        self._broken_reads = 0
+        return result
+
     def _retry_profile_later(self):
         # Only the profile tab is idempotent on a verified open lobby.
         if not self._profile_retry:
             self._profile_retry = time.monotonic() + 6
 
     def _recover_connection(self):
+        self._notice = None
         self._online()  # checks owner, cancellation, match identity and deadline
         if self._recovery is not None:
             return
@@ -1781,7 +1970,10 @@ class Port:
                 return
             if self._recovery is not None and not self._resume_connection():
                 return
-            f, im, g = self.read()
+            current = self._read_tick()
+            if current is None:
+                return
+            f, im, g = current
             if self._recovery is not None:
                 self._online()
                 p = self.db.phone(self.pid)
@@ -1799,6 +1991,19 @@ class Port:
                 self._observation = None
                 self.status("Сверяю экран VSPhone")
             self._tick(f, im, g)
+        except ValueError as exc:
+            # The Windows OCR worker resets its pipe before raising this error.
+            # A prompt or lobby scan can be repeated, not the last gesture.
+            p = self.db.phone(self.pid)
+            if (str(exc) != "Недоступен Windows OCR" or not p or p["oid"]
+                    or p["job"] not in ("", "farm") or p["guard"]):
+                raise
+            self._notice = self.ready_candidate = None
+            self._setup_retry_at = time.monotonic() + 2
+            self.status("Повторяю чтение экрана")
+            if time.monotonic() >= self._preview_log_at:
+                self._preview_log_at = time.monotonic() + 30
+                self._link_event("повтор OCR · " + error_tag(exc))
         except PreviewUnavailable:
             # Only a pre-deal read failed. Start with a new frame next tick.
             return
@@ -1814,7 +2019,7 @@ class Port:
             or (self.stop and self.stop.is_set())
         ):
             return
-        if not p["online"] or now() - self.db.info["vs"] > 100:
+        if not p["online"] or self.db.info.get("vs_error") or now() - self.db.info["vs"] > 100:
             self.ready_candidate = None
             self.status("Жду обновления статуса VSPhone")
             return
@@ -1848,12 +2053,102 @@ class Port:
             self.status(message)
             self.db.log(f"Телефон {p['display_number']} · {message}")
 
+    def _closed_notice(self, f, im, g, p):
+        """Dismiss one specific modal. Never use a saved coordinate as a command."""
+        candidate, self._notice = self._notice, None
+        if (
+            p["job"] not in ("", "farm") or p["oid"]
+            or g.get("phase") not in ("unknown", "open")
+            or g.get("hand") or g.get("piles") or not farm_dialog.possible(im)
+        ):
+            return False
+        # The modal obscures the controls behind it even if OCR fails.
+        self.ready_candidate = None
+        if self._notice_sent and time.monotonic() - self._notice_sent < 8:
+            return True
+        if not self.db.config()["farm"]:
+            return True
+        point = farm_dialog.closed_table_ok(im, vision.ocr)
+        if not point or not f.get("frame"):
+            self.status("Сверяю сообщение на экране")
+            return True
+        owner = self._setup_owner(p)
+        if (
+            not candidate or candidate[0] != owner or candidate[1] == f["frame"]
+            or time.monotonic() - candidate[2] > 6
+            or max(abs(a - b) for a, b in zip(point, candidate[3])) > 18
+        ):
+            self._notice = (owner, f["frame"], time.monotonic(), point)
+            self.status("Игра закрыта · проверяю кнопку ОК")
+            return True
+        db = self.db
+        with db.lock:
+            current = db.phone(self.pid)
+            if (
+                not current or self._setup_owner(current) != owner
+                or db.halt or (self.stop and self.stop.is_set()) or current["guard"]
+                or not current["enabled"] or not current["online"]
+                or not db.config()["farm"] or db.info.get("vs_error")
+                or now() - db.info["vs"] > 100 or db.refs.get(self.pid) != self.code
+                or current["key"] != identifier(self.code)
+                or self._setup_wait or "task" in self.s or self._recovery is not None
+                or time.monotonic() - self.last > 6
+                or time.monotonic() - self.control.last_action < 2.22
+            ):
+                return True
+            self._notice_sent = time.monotonic()
+            self._notice_owner = owner
+            self.status("Игра закрыта · нажимаю ОК и сверяю профиль")
+        self._send_setup(
+            {"frame": f["frame"], "confirm": True, "action": "tap",
+             "x": point[0], "y": point[1]},
+            point, label="закрытие уведомления",
+        )
+        self._link_event("окно закрытой игры · ОК отправлено · жду новый экран")
+        # No settlement on a dialog. The normal lobby/profile path verifies
+        # the balance, records a dealt game or releases an unplayed table.
+        self.deadline = now() + 120 if p["job"] else 0
+        self.profile_sent = False
+        self._profile_retry = time.monotonic() if self.phase == "verify_deal" else 0
+        return True
+
     def _tick(self, f, im, g):
         db = self.db
         p = db.phone(self.pid)
         cfg = db.config()
         kind = p["job"] or "farm"
         phase = g["phase"]
+        if self._closed_notice(f, im, g, p):
+            return
+        # A readable hand is evidence for choosing a card, not a prerequisite
+        # for checking a finished stake. This branch is farm-only and never
+        # grants permission to start another game before reconciliation.
+        if self.phase == "link_check":
+            self._check_link_result(im, g, p)
+            return
+        if (
+            p["job"] == "farm" and p["started"] and not p["oid"]
+            and self.allowed("farm") and self.phase in (
+                "playing", "await_deal", "verify_deal", "return_balance", "skip_opponent"
+            )
+        ):
+            expired = self.deadline and now() > self.deadline
+            unread = self.phase == "playing" and not self.saw_hand
+            if expired or (unread and phase in ("open", "setup", "profile")):
+                self._begin_link_check(p, RECHECK_TIMEOUT if expired else RECHECK_DEAL)
+                # Re-enter the profile reader for a verified pair after a direct jump.
+                if phase != "profile":
+                    self._check_link_result(im, g, p)
+                return
+            if phase == "profile" and _counters(g) is not None:
+                delta = g["credits"] - p["baseline"]
+                if not self._skipped_opponent and (
+                    (not self.saw_hand and delta)
+                    or (self.saw_hand and not farm_payout(delta, p["stake"]))
+                ):
+                    interrupted = self.link.interrupted or self._notice_owner == self._setup_owner(p)
+                    self._begin_link_check(p, RECHECK_LINK if interrupted else RECHECK_DEAL)
+                    return
         # Farm always starts from a verified balance. Even a fresh public
         # lobby is only a way back to the profile, never a source of games.
         if phase in ("open", "setup") and not p["job"] and self.allowed("balance"):
@@ -1997,9 +2292,10 @@ class Port:
                 self.play(f, im, g, p)
                 return
             if kind == "farm" and self.phase == "playing" and vision.finished_table(g):
-                if not self.saw_hand:
-                    raise Check("Не подтверждена раздача · сверьте баланс")
-                self.leave_finished_table(f)
+                if self.saw_hand:
+                    self.leave_finished_table(f)
+                else:
+                    self._begin_link_check(p, RECHECK_DEAL)
                 return
             if (
                 kind == "farm"
@@ -2007,30 +2303,29 @@ class Port:
                 and phase in ("open", "setup")
             ):
                 if self.phase == "playing":
-                    if not self.saw_hand:
-                        raise Check("Не подтверждена раздача · сверьте баланс")
                     self.phase = "return_balance"
                     self.deadline = now() + 120
                     self.status("Партия завершена · сверяю баланс")
-                if self.profile_sent:
-                    if phase == "open" and 0 < self._profile_retry <= time.monotonic():
-                        fresh = self.profile_frame(im, "farm")
-                        if fresh is not None:
-                            self._profile_retry = -1
-                            self.act(fresh, PROFILE_TAB, "farm")
+                if self.profile_sent and time.monotonic() < self._profile_retry:
                     return
                 if phase == "open":
                     self.open_profile(im, "farm")
                 elif phase == "setup":
-                    self.profile_sent = True
-                    self.act(f, PROFILE_TAB, "farm")
+                    fresh, _, second = self.read()
+                    if second["phase"] == "setup" and self.allowed("farm"):
+                        self.profile_sent = True
+                        self._profile_retry = time.monotonic() + 8
+                        self.act(fresh, PROFILE_TAB, "farm")
                 return
             if kind == "farm" and (self.phase == "return_balance" or phase == "table"):
                 return
             words = vision.ocr(im)
             if kind == "farm":
                 if vision.finished_table(g, words):
-                    self.leave_finished_table(f)
+                    if self.saw_hand:
+                        self.leave_finished_table(f)
+                    else:
+                        self._begin_link_check(p, RECHECK_DEAL)
                 return
             text = " ".join(w["s"] for w in words).casefold()
             if (
@@ -2191,6 +2486,12 @@ def _poll_phone(db, stop, pid, code, port):
                 stop.wait(3)
                 continue
             cfg = db.config()
+            if cfg["farm"] and link_claim(p) and not db.halt:
+                with port.lock:
+                    port.resume_old_link()
+                p = db.phone(pid)
+                if not p:
+                    break
             in_game = p["job"] == "farm" and bool(p["started"])
             running = (
                 (p["online"] or in_game)
@@ -2225,12 +2526,14 @@ def _poll_phone(db, stop, pid, code, port):
                     if not current:
                         break
                     if running and not (current["guard"] or db.halt or stop.is_set()):
+                        if not isinstance(e, (Check, phone_link.Disconnected)):
+                            db.log(f"Телефон {current['display_number']} · {port.phase} · {error_tag(e)}")
                         stop_job(
                             db,
                             current,
                             str(e)
                             if isinstance(e, (Check, phone_link.Disconnected))
-                            else "Проверьте экран и связь с телефоном",
+                            else f"Нужна проверка · {error_tag(e)}",
                         )
                     elif not running:
                         port.status("Не получен кадр")

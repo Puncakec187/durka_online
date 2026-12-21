@@ -13,6 +13,48 @@ import services
 
 TRIAL_STATUS = "Проверка фарма · одна партия, 100 кр."
 
+# Older workers protected interrupted matches under this exact message.
+LINK_STOP = "Проверьте экран и связь с телефоном"
+RECHECK_LINK = "Сверяю итог после обрыва связи"
+RECHECK_DEAL = "Сверяю итог непрочитанной раздачи"
+RECHECK_TIMEOUT = "Сверяю итог после истечения времени"
+RECOVERABLE_STOPS = {
+    LINK_STOP, RECHECK_LINK, RECHECK_DEAL, RECHECK_TIMEOUT,
+    "Не подтверждена раздача · сверьте баланс",
+    "Истекло время ожидания. Проверьте стол",
+    "Неясный результат партии",
+}
+
+
+def farm_payout(delta, stake):
+    return delta == -stake or 100 * delta == 96 * stake
+
+
+def link_claim(p):
+    """Old automatic stops that can be reconciled via the profile only."""
+    return bool(
+        p and p["enabled"] and p["online"] and p["guard"]
+        and p["job"] == "farm" and not p["oid"] and p["started"]
+        and p["stake"] in market.STAKES and type(p["baseline"]) is int
+        and p["status"] in RECOVERABLE_STOPS
+    )
+
+
+def error_tag(exc):
+    """Keep location and type, never payloads, signed URLs or local variables."""
+    trace = exc.__traceback__
+    while trace and trace.tb_next:
+        trace = trace.tb_next
+    tag = type(exc).__name__
+    if trace:
+        code = trace.tb_frame.f_code
+        tag += f" · {Path(code.co_filename).name}:{trace.tb_lineno} {code.co_name}"
+    status = getattr(exc, "status_code", None)
+    if type(status) is int:
+        tag += f" · код {status}"
+    return tag
+
+
 DEFAULTS = {
     "rate": 520,
     "title": market.DEFAULT_TITLE,
@@ -634,6 +676,10 @@ class Live:
             )
         ):
             return ""
+        return self.reset_identity(p)
+
+    @staticmethod
+    def reset_identity(p):
         fields = ("key", "changed", "job", "started", "stake", "baseline")
         return identifier(json.dumps([p[k] for k in fields]))
 
@@ -681,22 +727,7 @@ class Live:
                         self._insert_game(p, delta, seen)
                         message = f"Партия сверена по профилю · {delta:+} кр."
                     else:
-                        self.sql(
-                            """INSERT INTO farm_reviews(phone,ts,started,stake,baseline,balance,
-                               seen,phase,opponent,reason) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                            (
-                                pid,
-                                stamp,
-                                p["started"],
-                                stake,
-                                p["baseline"],
-                                p["balance"],
-                                p["seen"],
-                                p["phase"],
-                                p["opponent"],
-                                p["status"],
-                            ),
-                        )
+                        self._save_review(p, stamp, p["status"])
                         message = "Результат не подтверждён. Партия сохранена для ручной сверки."
                     self.log(
                         f"Телефон {p['display_number']} · {message} Старт {p['started']} · ставка {stake} · баланс {p['baseline']} → {p['balance']}"
@@ -711,6 +742,54 @@ class Live:
             except Exception:
                 self.db.rollback()
                 raise
+
+    def _save_review(self, p, stamp, reason):
+        self.sql(
+            """INSERT INTO farm_reviews(phone,ts,started,stake,baseline,balance,
+               seen,phase,opponent,reason) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (p["id"], stamp, p["started"], p["stake"], p["baseline"], p["balance"],
+             p["seen"], p["phase"], p["opponent"], reason),
+        )
+
+    def reconcile_link(self, pid, owner, reason=RECHECK_LINK):
+        """Close a disconnected claim once. Never infer a draw from a stale balance."""
+        with self.lock:
+            p = self.phone(pid)
+            stamp = now()
+            if (
+                self.halt or not p or not p["online"] or not p["enabled"]
+                or p["guard"] or p["oid"] or p["job"] != "farm"
+                or not p["started"] or self.reset_identity(p) != owner
+                or p["stake"] not in market.STAKES or p["phase"] != "profile"
+                or not p["seen"] or not 0 <= stamp - p["seen"] <= 15
+                or p["seen"] < p["started"] or type(p["baseline"]) is not int
+                or type(p["balance"]) is not int or p["balance"] < 0
+                or p["baseline"] < p["stake"]
+                or self.one("SELECT 1 FROM orders WHERE phone=? AND state='paid'", (pid,))
+            ):
+                return False
+            delta = p["balance"] - p["baseline"]
+            if abs(delta) > p["stake"]:
+                return False
+            if (0 < p["seen"] - p["started"] <= 1200
+                    and farm_payout(delta, p["stake"])):
+                self.record(pid, delta)
+                message = f"Партия сверена по профилю · {delta:+} кр."
+            else:
+                message = "Баланс подтверждён · результат сохранён на сверку"
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    self._save_review(p, stamp, reason)
+                    self.sql(
+                        """UPDATE phones SET job='',started=NULL,opponent='',stake=0,
+                           baseline=NULL,status=? WHERE id=?""", (message, pid)
+                    )
+                    self.db.commit()
+                except Exception:
+                    self.db.rollback()
+                    raise
+            self.log(f"Телефон {p['display_number']} · {message}")
+            return True
 
     def _insert_game(self, p, delta, stamp):
         self.sql(
@@ -874,10 +953,24 @@ class Live:
                 self.market_refresh.set()
             if services.connected()["vs"] and (force or now() >= next_vs):
                 try:
+                    recovering = bool(self.info["vs_error"])
                     self.inventory()
-                except Exception:  # noqa: BLE001 - fail closed on provider or parsing errors
-                    self.info["vs_error"] = "Нет связи с VSPhone"
-                    self.sql("UPDATE phones SET online=0")
+                    if recovering:
+                        self.log("VSPhone · список устройств снова получен")
+                except Exception as exc:  # noqa: BLE001 - inventory retries independently
+                    # A failed list request says nothing about an individual pad.
+                    # Retain only recent positive observations, never renew the stamp.
+                    with self.lock:
+                        age = now() - self.info["vs"]
+                        recent = (
+                            isinstance(exc, (services.TemporaryError, ConnectionError, TimeoutError))
+                            and self.info["vs"] and 0 <= age < 100
+                        )
+                        if not self.info["vs_error"] or vs_delay == 8:
+                            self.log(f"VSPhone · список устройств · {error_tag(exc)} · повтор через {vs_delay} с")
+                        self.info["vs_error"] = "Повторяю запрос списка VSPhone"
+                        if not recent:
+                            self.sql("UPDATE phones SET online=0")
                     next_vs = now() + vs_delay
                     vs_delay = min(vs_delay * 2, 15)
                 else:

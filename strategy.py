@@ -218,9 +218,137 @@ class TableMemory:
         self.role = None
         self.pairs = set()
         self.pickup = set()
+        self._taking = {}
+        self._opponent_start = 6
+        self._attacks = set()
+        self._defence_hand = set()
+        self._attack_hand = set()
         self.hand = HandMemory()
         self.own = OwnPlays()
         self.last_attack = None
+
+    def _count_hand(self, state, role, piles, visible):
+        """Track the opponent's size before this bout, independently of gestures."""
+        action = state["action"]
+        current = dict(piles)
+        defending = (
+            set(state["hand"]).union(b for _, b in piles if b)
+            if role == "defend"
+            else set()
+        )
+        if role and self.role and role != self.role:
+            if role == "defend" and self._attack_hand - defending:
+                # They covered an extra throw between captures. Do not assign
+                # the unseen reply to them a second time in a future deal.
+                self.known.clear()
+                self._opponent_start = 6
+            # A change of lead means each player spent one card per pair.
+            # If the last table was missed, drop the excess rather than
+            # carrying a stale estimate across a gap in observations.
+            if (
+                self._attacks
+                and self._attacks <= self.pairs
+                and len(self.pairs) == 2 * len(self._attacks)
+            ):
+                self._opponent_start = max(6, self._opponent_start - len(self._attacks))
+            else:
+                self._opponent_start = 6
+            self._attacks.clear()
+        if action == "lead":
+            # One net extra card per attack. All previous covers return to
+            # the defender as part of the pickup, including spent trumps.
+            if self.pickup:
+                self._opponent_start += len(self._taking)
+            elif self._attacks:
+                self._opponent_start = 6
+            self._attacks.clear()
+        elif role and piles:
+            if self._attacks and not self._attacks <= current.keys():
+                # When we pick up, the new hand contains the original hand
+                # (including our covers) plus every attack, even late throws.
+                gained = defending - self._defence_hand
+                if (
+                    role == "defend"
+                    and len(self._defence_hand) >= 6
+                    and self._defence_hand <= defending
+                    and self._attacks <= gained
+                    and len(gained) <= 6
+                ):
+                    self._opponent_start = max(6, self._opponent_start - len(gained))
+                else:
+                    self._opponent_start = 6
+            self._attacks = set(current)
+        elif action == "wait" and self._attacks and self._attacks <= current.keys():
+            self._attacks = set(current)
+        if role:
+            self._defence_hand = defending
+            self._attack_hand = set(state["hand"]) if role == "attack" else set()
+        elif action == "wait" and self._attack_hand:
+            self._attack_hand.difference_update(a for a, b in piles if b)
+
+        # A final throw may appear only on a Wait frame. Extend a confirmed
+        # pickup only if the previous pairs and all uncovered cards persist.
+        if action == "pass" or (
+            action == "wait"
+            and self._taking
+            and self._taking.items() <= current.items()
+            and all(b is None for a, b in piles if a not in self._taking)
+        ):
+            self._taking = current
+            self.pickup = visible
+        elif action == "lead":
+            self.known.update(self.pickup)
+            self.pickup.clear()
+            self._taking.clear()
+        elif role:
+            self.pickup.clear()
+            self._taking.clear()
+
+    def _finish_drag(self, state):
+        """A clean return to the lead can skip a final cover or last throw."""
+        drag = self.own.pending
+        if (
+            not drag
+            or not drag.verified
+            or drag.rejected
+            or not drag.can_replan
+            or state.get("action") != "lead"
+            or state.get("uncertain", True)
+            or state.get("piles")
+            or state.get("restored_card")
+        ):
+            return
+        hand = set(state.get("hand", ()))
+        rest = set(drag.hand) - {drag.card}
+        if (
+            not hand
+            or not rest <= hand <= PACK
+            or len(hand) != len(state["hand"])
+            or drag.card in hand
+            or drag.card in self.out
+            or (drag.empty and rest != hand)
+        ):
+            return
+        if drag.action == "pass" and self.role == "attack" and self.pickup:
+            if (
+                self._taking == dict(drag.piles)
+                and not (self.pickup & hand)
+                and drag.card[0] in {c[0] for c in self.pickup}
+            ):
+                self.pickup.add(drag.card)
+                self._taking[drag.card] = None
+            return
+        last = self.own.last_cover()
+        if not last or self.role != "defend":
+            return
+        table = {c for pair in last["pairs"] for c in pair}
+        if (
+            self.pairs <= table <= PACK
+            and not table & (hand | self.out)
+            and len(table) == len(last["pairs"]) * 2
+            and all(beats(b, a, self.trump) for a, b in last["pairs"])
+        ):
+            self.pairs.update(table)
 
     def played(self, state, point, *, rejected=False):
         verified = (
@@ -310,6 +438,7 @@ class TableMemory:
             self.trump = trump
             self.epoch = epoch
         self._misses = 0
+        self._finish_drag(state)
         self.own.observe(state, discarded=self.out)
         if state.get("rejected_card"):
             # The swipe never removed the card. Cancel the expected change.
@@ -348,7 +477,18 @@ class TableMemory:
         hand = state.get("hand", ())
         piles = state.get("piles", ())
         visible = {c for pair in piles for c in pair if c}
-        if not hand or not visible.issubset(PACK) or not PACK.issuperset(hand):
+        if (
+            not hand
+            or not visible.issubset(PACK)
+            or not PACK.issuperset(hand)
+            or len(set(hand)) != len(hand)
+            or not visible.isdisjoint(hand)
+            or len(visible) != sum(1 + (b is not None) for a, b in piles)
+            or any(b and not beats(b, a, trump) for a, b in piles)
+        ):
+            # A stale duplicate cannot prove new ownership. Retire a known
+            # card as soon as it reappears, even if another index conflicts.
+            self.known.difference_update(visible, hand)
             return
         action = state["action"]
         role = {
@@ -357,19 +497,11 @@ class TableMemory:
             "pass": "attack",
             "take": "defend",
         }.get(action)
+        self._count_hand(state, role, piles, visible)
         if role and self.role != role:
             self.out.update(self.pairs)
             self.pairs.clear()
             self.role = role
-        # A pickup or another lead is not evidence that the earlier cards left play.
-        if action == "pass":
-            # Only a later lead by us confirms that the defender picked up.
-            self.pickup = visible
-        elif action == "lead":
-            self.known.update(self.pickup)
-            self.pickup.clear()
-        elif role == "defend":
-            self.pickup.clear()
         if action in ("pass", "lead"):
             self.pairs.clear()
         elif piles and self.role and not self.pickup:
@@ -394,6 +526,15 @@ class TableMemory:
             state["attack_limit"] = 6 if self.out - conflict else 5
         state["discarded"] = tuple(sorted(self.out - conflict))
         state["opponent_known"] = tuple(sorted(self.known))
+        if role and state.get("stock_empty") is False:
+            spent = (
+                len(piles) if role == "defend" else sum(b is not None for a, b in piles)
+            )
+            held = max(len(self.known), self._opponent_start - spent)
+            # While a stock is visible, at least one trump must remain in it.
+            available = PACK.difference(self.out, hand, visible)
+            if held < len(available):
+                state["opponent_count"] = held
 
 
 def opening(hand, trump, empty, discarded=(), known=()):
@@ -430,10 +571,19 @@ def opening(hand, trump, empty, discarded=(), known=()):
 
 
 def _draw_choice(
-    hand, trump, discarded, options, default, *, known=(), defending=(), throwing=()
+    hand,
+    trump,
+    discarded,
+    options,
+    default,
+    *,
+    known=(),
+    held=None,
+    defending=(),
+    throwing=(),
 ):
     """Prefer the established move unless the same deals favour a different one."""
-    if len(options) < 2 or len(discarded) < 10 or len(hand) > 9:
+    if len(options) < 2 or len(discarded) < 4 or len(hand) > 9:
         return default
     scores = draw_phase.advance(
         tuple(hand),
@@ -443,6 +593,7 @@ def _draw_choice(
         tuple(defending),
         tuple(options),
         tuple(map(tuple, throwing)),
+        held=held,
     )
     if not scores:
         return default
@@ -451,7 +602,9 @@ def _draw_choice(
     )[0]
 
 
-def throw_in(options, hand, trump, empty, taking, *, piles=(), discarded=()):
+def throw_in(
+    options, hand, trump, empty, taking, *, piles=(), discarded=(), known=(), held=None
+):
     card = min(options, key=lambda c: (c[1] == trump, RANKS.index(c[0])))
     # Keep the last trumps during the draw phase. A spare low trump may still
     # press an opponent who is defending, but never donate it after a pickup.
@@ -473,7 +626,14 @@ def throw_in(options, hand, trump, empty, taking, *, piles=(), discarded=()):
         # who takes gets the whole table, including their earlier covers.
         choices = [c for c in options if c[1] != trump]
         return _draw_choice(
-            hand, trump, discarded, [*choices, None], card, throwing=piles
+            hand,
+            trump,
+            discarded,
+            [*choices, None],
+            card,
+            throwing=piles,
+            known=known,
+            held=held,
         )
     table = tuple(c for pair in piles for c in pair if c)
     if empty is True and discarded and table:
@@ -770,6 +930,7 @@ def plan(
     defending=(),
     options=None,
     known=(),
+    held=None,
     allow_take=False,
 ):
     """Rank legal actions using public information and the cost of the next reply."""
@@ -812,6 +973,7 @@ def plan(
             candidates,
             default,
             known=known,
+            held=held,
             defending=defending,
         )
     if not empty or not discarded or (len(options) < 2 and not allow_take):

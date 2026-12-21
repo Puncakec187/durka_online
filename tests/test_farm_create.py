@@ -226,6 +226,8 @@ class FarmCreate(TestCase):
     def test_new_hand_during_lobby_check_cancels_exit(self):
         self.tick(setup(), setup())
         self.tick(ready())
+        self.db.sql("UPDATE phones SET started=started-60")
+        self.port.match = None
         self.tick(lobby(), DEAL)
         self.assertEqual(self.port.phase, "await_deal")
         self.tick(DEAL)
@@ -233,8 +235,11 @@ class FarmCreate(TestCase):
         self.assertEqual(self.taps(), [lp.CREATE_TABLE, lp.READY])
         self.tick(ready())
         self.tick(profile(), profile())
+        self.assertEqual(self.port.phase, "link_check")
+        self.assertEqual(self.db.stats(0)["games"], 0)
+        self.tick(profile(4779), profile(4779))
         self.assertEqual(self.db.stats(0)["games"], 1)
-        self.assertEqual(self.db.stats(0)["total"], 0)
+        self.assertEqual(self.db.stats(0)["total"], 96)
 
     def test_unseen_deal_changed_balance_requires_review(self):
         self.tick(setup(), setup())
@@ -242,8 +247,9 @@ class FarmCreate(TestCase):
         self.tick(lobby(), lobby())
         self.tick(profile(4583), profile())
         self.assertEqual(self.db.phone(1)["job"], "farm")
-        with self.assertRaisesRegex(lp.Check, "баланс изменился"):
-            self.tick(profile(4583), profile(4583))
+        self.tick(profile(4583), profile(4583))
+        self.assertEqual(self.port.phase, "link_check")
+        self.assertFalse(self.db.phone(1)["guard"])
         self.assertEqual(self.db.stats(0)["games"], 0)
         self.assertEqual(self.db.phone(1)["baseline"], 4683)
         self.assertEqual(self.taps().count(lp.CREATE_TABLE), 1)
