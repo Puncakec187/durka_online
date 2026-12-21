@@ -419,6 +419,10 @@ class Controller:
         layout = None
         if local:
             pixels, game, layout = local_frame(image, width, height)
+            # Keep original bytes local to the farm observer. Never expose them in a receipt.
+            observer = getattr(self, "local_observer", None)
+            if observer is not None:
+                observer(image, game)
         else:
             pixels = f"data:image/{kind};base64," + base64.b64encode(image).decode("ascii")
             game = game_view.analyze(image)

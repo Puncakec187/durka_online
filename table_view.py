@@ -2,6 +2,7 @@
 
 from itertools import groupby, pairwise
 
+from card_vision import runtime
 from cards import RANKS, SUITS, beats, cover_suits, visible_moves
 
 try:
@@ -589,6 +590,42 @@ def _single_card(labels, part, *, max_length=164):
     )
 
 
+def _left_edge_single(white, rect, marks):
+    """Recheck a face clipped by the trump exclusion before closing the mask."""
+    x, y, w, h = rect
+    if x > 75 or y >= 516 or y + h <= 391:
+        return None
+    # The gap to the trump can be just one pixel. Closing it joins both
+    # faces. Keep the whole height so a low cover cannot get cropped away.
+    labels, parts = _parts(white[171:636, :205])
+    for part in parts:
+        _, left, top, width, height, area = part
+        top += 171
+        if not (
+            area >= 3700
+            and 45 <= left < 75
+            and left <= x + 2
+            and abs(top - y) <= 3
+            and abs(left + width - (x + w)) <= 3
+            and abs(top + height - (y + h)) <= 3
+            and _single_card(labels, part)
+        ):
+            continue
+        # A separate white card must actually extend into the removed strip.
+        if not np.any(labels[220:345, 49:75] == part[0]):
+            continue
+        inside = [
+            m
+            for m in marks
+            if left - 3 <= m[0] < left + width and top - 3 <= m[1] < top + height
+        ]
+        if len(inside) == 1:
+            cx, cy, _ = inside[0]
+            if 3 <= cx - left <= 21 and 4 <= cy - top <= 25:
+                return inside[0]
+    return None
+
+
 def _right_edge_single(
     white, rect, mark, *, history, trace, rim_singles=None, follow=None
 ):
@@ -688,10 +725,21 @@ def _piles(
             for cx, cy, c in marks
             if x - 3 <= cx < x + w and y - 3 <= cy < y + h
         ]
+        # The trump mask may slice off the top-left index or make a lone
+        # attack look like two overlapping cards. Verify only that contour.
+        edge = x + w == 451
+        single = not edge and len(visible) == 1 and _single_card(labels, part)
+        restored = False
+        if x <= 75 and len(visible) <= 1 and not single:
+            mark = _left_edge_single(white, (x, y, w, h), marks)
+            if mark is not None and (not visible or visible == [mark]):
+                visible = [mark]
+                restored = single = True
         counted += len(visible)
         if trace is not None:
             trace.append({"rect": [x, y, w, h], "marks": visible})
-        edge = x + w == 451
+            if restored:
+                trace[-1]["left_single"] = True
         if edge and len(visible) == 1:
             overlapping = not _right_edge_single(
                 white,
@@ -708,9 +756,9 @@ def _piles(
             overlapping = len(visible) == 1 and (
                 visible[0][1] - y > 32
                 or visible[0][0] - x > 32
-                or not _single_card(labels, part)
+                or not single
             )
-        height_limit = 204 if edge_defence and edge and len(visible) == 2 else 199
+        height_limit = 204 if (edge_defence or recheck_pairs) and edge and len(visible) == 2 else 199
         if (overlapping and not allow_overlap) or not (
             71 <= w <= 166 and 116 <= h <= height_limit and len(visible) in (1, 2)
         ):
@@ -2249,7 +2297,13 @@ def recover_frame(
     return first
 
 
-def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
+def read_live_table(image, *, trace=None):
+    """Primary full-screen reader. Local filter retries use read_table separately."""
+    return read_table(image, trace=trace, neural=True)
+
+
+def read_table(image, *, interpolation=None, ink_margin=0, trace=None, neural=False):
+    """Share layout and legality checks between inference, retries and old masks."""
     if (
         cv is None
         or not 1.77 <= image.height / image.width <= 2.30
@@ -2286,21 +2340,29 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         red, black = _masks(frame, ink_margin, ink_margin, red_floor=165 - ink_margin)
     masks = (red, black)
     widths = {}
-    hand = _read_hand(masks, footer, widths=widths)
-    original_hand = hand
-    if action in ("take", "lead", "done", "pass") and (
-        not hand
-        or hand[0][0] > 47
-        or hand[-1][0] < 260
-        or any(b[0] - a[0] > 65 for a, b in pairwise(hand))
-        or any("?" in c for _, _, c in hand)
-    ):
-        hand = _separate_fan(masks, footer, hand, widths, defence=action == "take")
-    separated = hand if hand is not original_hand else None
-    if action in ("lead", "take", "done", "pass"):
-        hand = _recover_gap(frame, hand, footer, widths=widths)
-    if action == "take":
-        hand = _reread_large_hand(frame, hand, footer, widths=widths)
+    zones = runtime.scan(image, footer) if neural else None
+    reader = "neural" if zones is not None else "classic"
+    targets = {}
+    separated = None
+    if zones is not None:
+        hand = zones["fan"]
+        targets = runtime.fan_targets(hand, footer)
+    else:
+        hand = _read_hand(masks, footer, widths=widths)
+        original_hand = hand
+        if action in ("take", "lead", "done", "pass") and (
+            not hand
+            or hand[0][0] > 47
+            or hand[-1][0] < 260
+            or any(b[0] - a[0] > 65 for a, b in pairwise(hand))
+            or any("?" in c for _, _, c in hand)
+        ):
+            hand = _separate_fan(masks, footer, hand, widths, defence=action == "take")
+        separated = hand if hand is not original_hand else None
+        if action in ("lead", "take", "done", "pass"):
+            hand = _recover_gap(frame, hand, footer, widths=widths)
+        if action == "take":
+            hand = _reread_large_hand(frame, hand, footer, widths=widths)
     if not hand:
         if action == "ready":
             return {
@@ -2328,15 +2390,23 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
     # On a 16:9 screen the tops of the player's cards can enter the fixed
     # 636px table scan. Use the same lower edge as the felt check above.
     end = footer - 205
-    board, piles, complete = _read_board(
-        frame[:end], (red[:end], black[:end]), white[:end], ink=ink
-    )
-    trump, stock_empty = _trump_and_stock(frame[: footer + 100], masks)
+    if zones is not None:
+        board = zones["board"]
+        piles, complete = _piles(white[:end], board)
+    else:
+        board, piles, complete = _read_board(
+            frame[:end], (red[:end], black[:end]), white[:end], ink=ink
+        )
+    trump, stock_empty = runtime.read_trump(frame) if zones is not None else ("?", None)
+    neural_trump = trump != "?"
+    if not neural_trump:
+        trump, stock_empty = _trump_and_stock(frame[: footer + 100], masks)
     cards = [c for _, _, c in hand]
     if trace is not None:
         boxes = []
         _piles(white[:end], board, trace=boxes)
         trace.update(
+            reader=reader,
             footer=footer,
             fan=hand,
             board=board,
@@ -2351,7 +2421,8 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
     complete &= action not in ("unknown", "ready")
     # Spacing changes substantially if an obscured index is missing.
     spaced = (
-        _spacing_ok(hand)
+        bool(targets)
+        or _spacing_ok(hand)
         or _regular_centers(hand, widths)
         or (
             action in ("take", "wait")
@@ -2568,6 +2639,12 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         "moves": moves,
         "uncertain": not complete,
     }
+    if neural:
+        result["reader"] = reader
+        result["trump_reader"] = "neural" if neural_trump else "classic"
+    if zones is not None:
+        # The local diagnostic mask must retain the very same visible indices.
+        result["_corners"] = zones
     if suits:
         result["throw_suits"] = suits
     if suspect:
@@ -2654,7 +2731,7 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         visible = _visible_sources(white, hand, footer)
         sx, sy = image.width / 486, image.height / frame.shape[0]
         result["lead_check"] = {
-            c: [round((x + 14) * sx), round((y + 53) * sy)]
+            c: [round(targets.get((x, y), x + 14) * sx), round((y + 53) * sy)]
             for x, y, c in hand
             if c in visible
         }
@@ -2686,7 +2763,7 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
                 "target": target,
                 "both": follow[0],
                 "centers": {
-                    c: [round((x + 14) * sx), round((y + 53) * sy)] for x, y, c in hand
+                    c: [round(targets.get((x, y), x + 14) * sx), round((y + 53) * sy)] for x, y, c in hand
                 },
                 "targets": {
                     c: [round((x + 36) * sx), round((y + 60) * sy)]
@@ -2720,7 +2797,7 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
             result["rim_check" if rim_singles else "edge_check"] = {
                 "piles": checked,
                 "centers": {
-                    c: [round((x + 14) * sx), round((y + 53) * sy)] for x, y, c in hand
+                    c: [round(targets.get((x, y), x + 14) * sx), round((y + 53) * sy)] for x, y, c in hand
                 },
                 "targets": {
                     c: [round((x + 36) * sx), round((y + 60) * sy)]
@@ -2757,7 +2834,7 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         sx, sy = image.width / 486, image.height / frame.shape[0]
         result["fan_check"] = {
             "centers": {
-                c: [round((x + 14) * sx), round((y + 53) * sy)]
+                c: [round(targets.get((x, y), x + 14) * sx), round((y + 53) * sy)]
                 for x, y, c in hand
                 if c != "??"
             },
@@ -2793,14 +2870,14 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
         # Locations belong only to this frame. Scale indices, not fixed card slots.
         sx, sy = image.width / 486, image.height / frame.shape[0]
         centers = {
-            c: [round((x + 14) * sx), round((y + 53) * sy)]
+            c: [round(targets.get((x, y), x + 14) * sx), round((y + 53) * sy)]
             for x, y, c in hand
             if "?" not in c and c != repeated
         }
         if _trump_only(result):
             # Slot coordinates are evidence only, never drag an unknown card.
             result["cover_slots"] = [
-                [round((x + 14) * sx), round((y + 53) * sy)] for x, y, _ in hand
+                [round(targets.get((x, y), x + 14) * sx), round((y + 53) * sy)] for x, y, _ in hand
             ]
         button = [round(92 * sx), round((footer + 48) * sy)]
         if duplicate_check:
@@ -2844,7 +2921,7 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
             }
         if defence_gaps:
             result["defence_gaps"] = {
-                i: [round((x + 14) * sx), round((y + 53) * sy)]
+                i: [round(targets.get((x, y), x + 14) * sx), round((y + 53) * sy)]
                 for i, (x, y, c) in enumerate(hand)
                 if "?" in c
             }
@@ -2855,7 +2932,7 @@ def read_table(image, *, interpolation=None, ink_margin=0, trace=None):
             x, y, _ = hand[index]
             result["hand_gap"] = {
                 "index": index,
-                "point": [round((x + 14) * sx), round((y + 53) * sy)],
+                "point": [round(targets.get((x, y), x + 14) * sx), round((y + 53) * sy)],
                 "button": button,
                 "transfer": transfer,
             }
@@ -3040,12 +3117,12 @@ def main():
             ok, frame = cap.read()
             if not ok:
                 parser.error("Не удалось прочитать кадр в это время.")
-            result = read_table(Image.fromarray(cv.cvtColor(frame, cv.COLOR_BGR2RGB)))
+            result = read_live_table(Image.fromarray(cv.cvtColor(frame, cv.COLOR_BGR2RGB)))
         finally:
             cap.release()
     else:
         with Image.open(args.file) as image:
-            result = read_table(image)
+            result = read_live_table(image)
     print(result["report"] if result else "Стол не распознан.")
 
 

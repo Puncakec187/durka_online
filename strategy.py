@@ -429,6 +429,28 @@ def opening(hand, trump, empty, discarded=(), known=()):
     return min(pool, key=score)
 
 
+def _draw_choice(
+    hand, trump, discarded, options, default, *, known=(), defending=(), throwing=()
+):
+    """Prefer the established move unless the same deals favour a different one."""
+    if len(options) < 2 or len(discarded) < 10 or len(hand) > 9:
+        return default
+    scores = draw_phase.advance(
+        tuple(hand),
+        trump,
+        tuple(discarded),
+        tuple(known),
+        tuple(defending),
+        tuple(options),
+        tuple(map(tuple, throwing)),
+    )
+    if not scores:
+        return default
+    return max(
+        zip(options, scores, strict=True), key=lambda cv: cv[1] + 2 * (cv[0] == default)
+    )[0]
+
+
 def throw_in(options, hand, trump, empty, taking, *, piles=(), discarded=()):
     card = min(options, key=lambda c: (c[1] == trump, RANKS.index(c[0])))
     # Keep the last trumps during the draw phase. A spare low trump may still
@@ -441,6 +463,18 @@ def throw_in(options, hand, trump, empty, taking, *, piles=(), discarded=()):
         return None
     if empty is True and len(hand) == 1:
         return card
+    if (
+        empty is False
+        and piles
+        and card[1] != trump
+        and taking == any(b is None for _, b in piles)
+    ):
+        # Compare each plain throw with ending the attack now. An opponent
+        # who takes gets the whole table, including their earlier covers.
+        choices = [c for c in options if c[1] != trump]
+        return _draw_choice(
+            hand, trump, discarded, [*choices, None], card, throwing=piles
+        )
     table = tuple(c for pair in piles for c in pair if c)
     if empty is True and discarded and table:
         them = PACK.difference(discarded, hand, table)
@@ -765,27 +799,21 @@ def plan(
                 10 * RANKS.index(c[0]) + 38 * pressure.get(c[0], 0),
             ),
         )
-    if (
-        not defending
-        and empty is False
-        and len(discarded) >= 10
-        and len(hand) <= 9
-        and len(options) > 1
-    ):
-        # Compare leads on identical deals. For a defence, prefer the direct
-        # assessment of legal replies over a guessed stock and table.
-        values = draw_phase.advance(
-            tuple(hand),
-            trump,
-            tuple(discarded),
-            tuple(known),
-            tuple(defending),
-            tuple(options),
+    if empty is False:
+        # Never substitute a trump for a legal plain cover or use a
+        # speculative result to authorize a voluntary pickup.
+        candidates = (
+            [c for c in options if c[1] == default[1]] if defending else options
         )
-        if values:
-            return max(
-                zip(options, values), key=lambda cv: cv[1] + 2 * (cv[0] == default)
-            )[0]
+        return _draw_choice(
+            hand,
+            trump,
+            discarded,
+            candidates,
+            default,
+            known=known,
+            defending=defending,
+        )
     if not empty or not discarded or (len(options) < 2 and not allow_take):
         return default
     unknown = sorted(

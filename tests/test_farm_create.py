@@ -187,7 +187,7 @@ class FarmCreate(TestCase):
         self.assertIn("баланс не изменился", p["status"])
         self.assertIsNone(self.port.match)
 
-    def test_only_one_retry_for_empty_tables_when_farm_enabled(self):
+    def test_empty_tables_back_off_until_a_real_deal(self):
         self.tick(setup(), setup())
         self.tick(ready())
         self.tick(lobby(), lobby())
@@ -201,11 +201,27 @@ class FarmCreate(TestCase):
         self.tick(setup(), setup())
         self.tick(ready())
         self.tick(profile(), profile())
-        self.assertEqual(self.db.phone(1)["guard"], 1)
+        self.assertEqual(self.db.phone(1)["guard"], 0)
+        self.assertIn("повтор через 10 с", self.db.phone(1)["status"])
         self.assertFalse(self.db.phone(1)["job"])
         self.tick(profile())
         self.assertEqual(self.taps().count(lp.CREATE_TABLE), 2)
         self.assertEqual(self.db.stats(0)["games"], 0)
+        for delay in (20, 40, 60, 60):
+            self.port.retry_after = 0
+            self.tick(setup(), setup())
+            self.tick(profile(), profile())
+            self.assertIn(f"повтор через {delay} с", self.db.phone(1)["status"])
+            self.assertFalse(self.db.phone(1)["guard"])
+        self.assertFalse(self.db.notifications)
+        self.assertEqual(self.db.stats(0)["games"], 0)
+        self.port.retry_after = 0
+        self.tick(setup(), setup())
+        self.tick(ready())
+        self.tick(DEAL)
+        self.tick(profile(4779), profile(4779))
+        self.assertEqual(self.port.unplayed, 0)
+        self.assertEqual(self.db.stats(0)["games"], 1)
 
     def test_new_hand_during_lobby_check_cancels_exit(self):
         self.tick(setup(), setup())
@@ -342,10 +358,119 @@ class FarmCreate(TestCase):
     def test_disable_before_ready(self):
         self.tick(setup(), setup())
         self.db.set("farm", False)
-        with self.assertRaises(lp.Check):
+        self.tick(ready())
+        self.tick(ready())
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE])
+        self.assertIsNone(self.db.phone(1)["started"])
+        self.assertFalse(self.db.phone(1)["guard"])
+        self.assertFalse(self.db.notifications)
+        self.db.set("farm", True)
+        self.tick(ready())
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE, lp.READY])
+
+    def test_pause_while_create_is_pending_keeps_reservation_until_verified_exit(self):
+        self.port.control.task.side_effect = [{"pending": True}] * 4 + [
+            {"done": True},
+            {"done": True},
+        ]
+        self.tick(setup(), setup())
+        self.db.set("farm", False)
+        self.tick()
+        self.tick(lobby())
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE])
+        self.port._check_create_at = time.monotonic() - 1
+        self.tick(lobby(), lobby())
+        self.tick(profile(), profile(4583))
+        self.assertEqual(self.db.phone(1)["job"], "farm")
+        self.tick(profile(), profile())
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE, lp.PROFILE_TAB])
+        self.assertFalse(self.db.phone(1)["job"])
+        self.assertFalse(self.db.phone(1)["guard"])
+        self.assertFalse(self.db.config()["farm"])
+        self.assertFalse(self.db.notifications)
+        self.assertEqual(self.db.stats(0)["games"], 0)
+
+    def test_pause_does_not_release_changed_balance_or_replaced_claim(self):
+        self.tick(setup(), setup())
+        self.db.set("farm", False)
+        with self.assertRaisesRegex(lp.Check, "баланс изменился"):
+            self.tick(profile(4583), profile(4583))
+        self.db.sql("UPDATE phones SET changed=changed+1")
+        with self.assertRaisesRegex(lp.Check, "задание"):
+            self.tick(profile(), profile())
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE])
+        self.assertEqual(self.db.phone(1)["job"], "farm")
+
+    def test_preflight_soft_pause_sends_nothing_and_rolls_back_unsent_create(self):
+        original = self.port.act
+
+        def pause(*args):
+            self.db.set("farm", False)
+            return original(*args)
+
+        with patch.object(self.port, "act", side_effect=pause):
+            self.tick(setup(), setup())
+        self.assertEqual(self.taps(), [])
+        self.assertFalse(self.db.phone(1)["job"])
+        self.assertFalse(self.db.phone(1)["stake"])
+        self.db.set("farm", True)
+        self.tick(setup(), setup())
+        with patch.object(self.port, "act", side_effect=pause):
             self.tick(ready())
         self.assertEqual(self.taps(), [lp.CREATE_TABLE])
         self.assertIsNone(self.db.phone(1)["started"])
+        self.tick(profile(), profile())
+        self.assertFalse(self.db.phone(1)["job"])
+
+    def test_paused_inventory_drop_during_lobby_check_retries_only_profile(self):
+        self.tick(setup(), setup())
+        self.db.set("farm", False)
+        original = self.port.act
+
+        def drop(*args):
+            self.db.sql("UPDATE phones SET online=0")
+            return original(*args)
+
+        with patch.object(self.port, "act", side_effect=drop):
+            self.tick(lobby(), lobby())
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE])
+        self.assertTrue(self.port._profile_retry)
+        self.db.sql("UPDATE phones SET online=1")
+        self.port._profile_retry = 0.001
+        self.tick(lobby(), lobby())
+        self.tick(profile(), profile())
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE, lp.PROFILE_TAB])
+        self.assertFalse(self.db.phone(1)["job"])
+
+    def test_parallel_reservations_release_only_the_phone_that_left(self):
+        phone1 = self.port
+        self.tick(setup(), setup())
+        code = "PHONE0004"
+        self.db.refs[4] = code
+        self.db.sql(
+            """INSERT INTO phones(id,key,suffix,online,enabled,seen,balance,coins,phase)
+            VALUES(4,?,'…0004',1,1,?,4683,13,'profile')""",
+            (live.identifier(code), live.now()),
+        )
+        self.port = lp.Port(self.db, 4, code)
+        self.port.control.action = Mock()
+        self.port.control.task = Mock(return_value={"done": True})
+        self.port._capture = Mock()
+        self.tick(setup(), setup())
+        self.db.set("farm", False)
+        self.port._capture.side_effect = TimeoutError
+        self.port.tick()
+        self.tick(ready())
+        self.tick(profile(), profile())
+        self.assertFalse(self.db.phone(4)["guard"] or self.db.phone(4)["job"])
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE])
+        self.assertEqual(self.db.phone(1)["job"], "farm")
+        self.port = phone1
+        self.tick(ready())
+        self.db.set("farm", True)
+        self.tick(ready())
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE, lp.READY])
+        self.assertFalse(self.db.notifications)
 
     def test_soft_pause_finishes_game_without_creating_another(self):
         self.tick(setup(), setup())
@@ -603,16 +728,23 @@ class FarmCreate(TestCase):
     def test_slow_matching_cannot_recreate_or_press_ready_after_timeout(self):
         self.tick(setup(), setup())
         self.port.deadline = live.now() - 1
-        with self.assertRaises(lp.Check):
-            self.tick(ready())
+        self.tick(ready())
         self.assertEqual(self.taps(), [lp.CREATE_TABLE])
+        self.tick(lobby(), lobby())
+        self.tick(profile(), profile())
+        self.assertFalse(self.db.phone(1)["guard"])
+        self.assertFalse(self.db.phone(1)["job"])
+        self.assertEqual(self.taps(), [lp.CREATE_TABLE, lp.PROFILE_TAB])
 
     def test_changed_reserve_before_ready_blocks_play(self):
         self.tick(setup(), setup())
         self.db.set("reserve", 4600)
-        with self.assertRaises(lp.Check):
-            self.tick(ready())
+        self.tick(ready())
         self.assertEqual(self.taps(), [lp.CREATE_TABLE])
+        self.tick(profile(), profile())
+        self.assertFalse(self.db.phone(1)["guard"])
+        self.assertFalse(self.db.phone(1)["job"])
+        self.assertEqual(self.db.stats(0)["games"], 0)
 
     def test_missing_maximum_never_guesses_a_higher_slider_value(self):
         self.db.set("low", 500)

@@ -388,7 +388,7 @@ class SingleGame:
             scan = landmarks(im)
             valid, label, masks = scan
             if valid and phase != "table":
-                attempt = table_view.read_table(im)
+                attempt = table_view.read_live_table(im)
                 if attempt:
                     g = attempt
                     v["game"] = g

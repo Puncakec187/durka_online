@@ -208,6 +208,7 @@ class Port:
     _setup_wait = None
     _setup_retry_at = 0
     _check_create_at = None
+    _create_owner = None
     _skipped_opponent = False
     _inventory_retry = 0.0
 
@@ -220,6 +221,8 @@ class Port:
             self._diagnostics = stall_diagnostics.Recorder(db.diagnostics_dir, pid)
         self.code = code
         self.control = vsphone.Controller(services.vs_request, services.phones)
+        if getattr(db, "training_frames", None) is not None:
+            self.control.local_observer = self._training_frame
         self.s = {"code": code}
         self.lock = threading.Lock()
         self.last = 0
@@ -239,6 +242,22 @@ class Port:
         self.retry_after = 0
         self.link = phone_link.Link(self._online, self.status, self._link_event)
 
+    def _training_frame(self, source, game):
+        if self.phase not in ("playing", "await_deal"):
+            return
+        try:
+            phone = self.db.phone(self.pid)
+            if phone and self.db.refs.get(self.pid) == self.code:
+                expected = self.memory.hand.expected if self.phase == "playing" else None
+                self.db.training_frames.offer(phone, self.phase, source, game, expected)
+        except Exception as exc:  # noqa: BLE001 - never fail a turn on a logging error
+            if not getattr(self, "_training_error", False):
+                self._training_error = True
+                try:
+                    self.db.log("Ошибка записи учебного кадра · " + type(exc).__name__)
+                except sqlite3.Error:
+                    pass
+
     def reset(self):
         if not self.lock.acquire(blocking=False):
             raise ValueError("Телефон занят")
@@ -254,6 +273,7 @@ class Port:
             self._task_result = ""
             self._profile_retry = 0
             self._setup_wait = self._check_create_at = None
+            self._create_owner = None
             self._setup_retry_at = 0
             self._clear_stall("reset")
             self.saw_hand = False
@@ -335,13 +355,13 @@ class Port:
             except phone_link.NETWORK as exc:
                 if (
                     not phone_link.classify(exc)[0]
-                    or not self.db.config()["farm"]
+                    or (not self.db.config()["farm"] and p["job"] != "farm")
                     or self.db.halt
                     or not p["enabled"]
                     or p["guard"]
                     or p["oid"]
                     or p["job"] not in ("", "farm")
-                    or (self.deadline and now() > self.deadline)
+                    or (self.deadline and now() > self.deadline and p["job"] != "farm")
                     or (self.stop is not None and self.stop.is_set())
                 ):
                     raise
@@ -490,11 +510,20 @@ class Port:
             or not p["enabled"]
             or p["guard"]
             or p["job"]
-            and p["job"] != kind
+            and p["job"] != ("farm" if kind == "reconcile" else kind)
             or db.refs.get(self.pid) != self.code
             or now() - db.info["vs"] > 100
         ):
             return False
+        if kind == "reconcile":
+            # Only Profile after leaving our unstarted table, never Ready.
+            return bool(
+                self.phase in ("farm_waiting", "skip_opponent", "verify_deal")
+                and self._owns_waiting_table(p)
+                and not self._setup_wait
+                and p["phase"] in ("open", "setup")
+                and p["balance"] == p["baseline"]
+            )
         if kind == "balance":
             return bool(
                 cfg["farm"]
@@ -527,7 +556,7 @@ class Port:
         return cfg["farm"] or bool(p["started"] and p["job"] == "farm")
 
     def act(self, f, point, kind):
-        if kind == "balance" and point != PROFILE_TAB:
+        if kind in ("balance", "reconcile") and point != PROFILE_TAB:
             raise Check("Для обновления баланса доступен только профиль")
         active = kind == "farm" and self.phase in (
             "await_deal",
@@ -575,7 +604,20 @@ class Port:
                 # The Ready gesture was never dispatched on this frame.
                 return False
             raise Check("Устаревший кадр · проверьте стол")
-        if not point or not self.allowed(kind):
+        if kind == "reconcile" and (
+            time.monotonic() - self.last > 6 or not self.allowed(kind)
+        ):
+            # Nothing sent. Unlike an uncertain task, a stale profile
+            # request can be rebuilt from a new pair of lobby frames.
+            self._profile_retry = time.monotonic() + 6
+            return False
+        if not point or (kind != "reconcile" and not self.allowed(kind)):
+            if (
+                kind == "farm"
+                and self.phase == "farm_waiting"
+                and point == CREATE_TABLE
+            ):
+                return False
             # Inventory may have changed between the frame and dispatch checks.
             if (
                 active
@@ -597,16 +639,18 @@ class Port:
                 self._wait_inventory()
                 return
             raise Check("Управление остановлено")
-        if (
-            kind == "farm"
-            and self.phase == "farm_waiting"
-            and (point != CREATE_TABLE or balance_due(self.db.phone(self.pid)))
-        ):
-            raise Check("Сверьте баланс перед созданием стола")
+        if kind == "farm" and self.phase == "farm_waiting":
+            p = self.db.phone(self.pid)
+            if point != CREATE_TABLE or not self._owns_waiting_table(p):
+                raise Check("Изменилось задание при настройке стола")
+            if balance_due(p) or time.monotonic() - self.last > 6:
+                return False
         if kind == "farm" and self.phase == "await_deal":
             # A soft pause finishes a dealt game, but cannot start a new one.
             cfg, p = self.db.config(), self.db.phone(self.pid)
             if not cfg["farm"] or not self.stake_allowed(cfg, p, p["stake"]):
+                if point == READY:
+                    return False
                 raise Check("Фарм остановлен до готовности · проверьте стол")
         if time.monotonic() - self.last > 6:
             raise Check("Устаревший кадр")
@@ -699,7 +743,7 @@ class Port:
                                 self.memory.own.pending,
                             )
                 return
-            if kind in ("farm", "balance"):
+            if kind in ("farm", "balance", "reconcile"):
                 self._send_setup(data, point)
                 return
             self.control.action(self.s, data)
@@ -717,6 +761,17 @@ class Port:
         return tuple(
             p[k]
             for k in ("key", "changed", "job", "started", "stake", "baseline", "oid")
+        )
+
+    def _owns_waiting_table(self, p):
+        return bool(
+            p
+            and p["job"] == "farm"
+            and not p["started"]
+            and not p["oid"]
+            and p["key"] == identifier(self.code)
+            and self._setup_owner(p) == self._create_owner
+            and not self.saw_hand
         )
 
     def _send_setup(self, data, point):
@@ -865,18 +920,19 @@ class Port:
             self.unplayed = (
                 self.unplayed + 1 if running and not self._skipped_opponent else 0
             )
-            hold = self.unplayed >= 2
+            # Only retry after two unchanged profile readings. Repeated
+            # empty lobbies slow this phone down without disabling it.
+            delay = min(60, 5 * 2 ** min(4, max(0, self.unplayed - 1)))
             status = "Стол закрыт до раздачи · баланс не изменился"
             if self._skipped_opponent:
                 status = "Соперник пропущен · баланс не изменился"
-            if hold:
-                status = "Два стола закрылись до раздачи · проверьте телефон"
-            elif running:
-                status += " · повтор через 5 с"
-            if not clear_unplayed(db.db, p, status, hold=hold):
+            if running:
+                status += f" · повтор через {delay} с"
+            if not clear_unplayed(db.db, p, status):
                 raise Check("Состояние телефона изменилось во время сверки")
-            db.log(f"Телефон {p['display_number']} · {p['suffix']} · {status}", hold)
-        self.retry_after = now() + 5 if running and not hold else 0
+            db.log(f"Телефон {p['display_number']} · {p['suffix']} · {status}")
+        self.retry_after = now() + delay if running else 0
+        self._create_owner = None
         self._skipped_opponent = False
         self.phase = ""
         self._check_create_at = None
@@ -905,14 +961,17 @@ class Port:
             0 < self._profile_retry <= time.monotonic()
         ):
             return True
+        kind = "farm" if p["started"] else "reconcile"
         if phase == "open":
-            fresh = self.profile_frame(im, "farm")
+            fresh = self.profile_frame(im, kind)
         elif phase == "setup" and (
-            self.phase != "farm_waiting" or self._check_create_at is not None
+            self.phase != "farm_waiting"
+            or self._check_create_at is not None
+            or now() - p["changed"] >= 45
         ):
             # A stale setup immediately after Create does not prove an exit.
             fresh, _, second = self.read()
-            if second["phase"] != "setup" or not self.allowed("farm"):
+            if second["phase"] != "setup" or not self.allowed(kind):
                 return True
         else:
             return False
@@ -922,7 +981,7 @@ class Port:
             self.phase = "verify_deal"
             self.deadline = now() + 45
             self.status("Возврат до раздачи · сверяю баланс")
-            self.act(fresh, PROFILE_TAB, "farm")
+            self.act(fresh, PROFILE_TAB, kind)
         return True
 
     def select(self, f, im, kind):
@@ -1055,6 +1114,7 @@ class Port:
                     (stake, now(), f"Создаю открытый стол · {stake} кр.", self.pid),
                 )
                 self.phase = "farm_waiting"
+                self._create_owner = self._setup_owner(db.phone(self.pid))
                 self._skipped_opponent = False
                 self._check_create_at = None
                 # Bound to this single Create, after two identical setup reads.
@@ -1069,7 +1129,22 @@ class Port:
                 self.slider_attempt = None
                 self.players_attempt = None
                 point = CREATE_TABLE
-        self.act(fresh, point, "farm")
+        if self.act(fresh, point, "farm") is False and point == CREATE_TABLE:
+            # Local preflight cancelled before dispatch. A lost receipt
+            # must keep the original claim instead of triggering a retry.
+            with db.lock:
+                latest = db.phone(self.pid)
+                if not self._owns_waiting_table(latest) or latest["guard"] or db.halt:
+                    return
+                db.sql(
+                    """UPDATE phones SET job='',stake=0,baseline=NULL,status=?
+                       WHERE id=? AND job='farm' AND started IS NULL AND guard=0 AND oid=''""",
+                    ("Создание отменено до отправки", self.pid),
+                )
+                self.phase = ""
+                self._create_owner = None
+                self.deadline = 0
+            return
         if point == CREATE_TABLE and not self._setup_wait:
             self.status(f"Свой стол · {stake} кр. · жду соперника")
 
@@ -1730,6 +1805,49 @@ class Port:
         except phone_link.RetryLater:
             self._recover_connection()
 
+    def _waiting_tick(self, f, im, g, p):
+        """A soft pause blocks new deals, not reconciliation of a creation."""
+        if (
+            self.db.halt
+            or p["guard"]
+            or not p["enabled"]
+            or (self.stop and self.stop.is_set())
+        ):
+            return
+        if not p["online"] or now() - self.db.info["vs"] > 100:
+            self.ready_candidate = None
+            self.status("Жду обновления статуса VSPhone")
+            return
+        if not self._owns_waiting_table(p) or self.db.refs.get(self.pid) != self.code:
+            raise Check("При ожидании раздачи изменилось задание телефона")
+        if self._setup_wait:
+            return
+        if p["balance"] != p["baseline"]:
+            raise Check("Раздачу не увидел, баланс изменился · нужна сверка")
+        if g["phase"] == "unconfirmed" or (
+            g["phase"] == "profile" and _counters(g) is None
+        ):
+            self.status("Баланс не подтверждён · проверяю ещё раз")
+            return
+        if self.check_exit_before_deal(im, g, p):
+            self.ready_candidate = None
+            return
+        if self.phase != "farm_waiting":
+            return
+        if self.deadline and now() > self.deadline:
+            message = "Время ожидания вышло · жду возврата в профиль"
+        elif not self.db.config()["farm"]:
+            message = "Фарм на паузе · жду закрытия стола"
+        elif not self.allowed("farm"):
+            message = "Ставка или резерв изменились · жду закрытия стола"
+        else:
+            self.farm_ready(f, im, g, p)
+            return
+        self.ready_candidate = None
+        if p["status"] != message:
+            self.status(message)
+            self.db.log(f"Телефон {p['display_number']} · {message}")
+
     def _tick(self, f, im, g):
         db = self.db
         p = db.phone(self.pid)
@@ -1748,17 +1866,11 @@ class Port:
                     self.status("Сверяю баланс в профиле")
                     self.act(fresh, PROFILE_TAB, "balance")
                 return
-        if (
-            self.phase == "farm_waiting"
-            and cfg["farm"]
-            and (not p["online"] or now() - db.info["vs"] > 100)
+        if self.phase == "farm_waiting" or (
+            self.phase in ("verify_deal", "skip_opponent") and not p["started"]
         ):
-            self.status("Жду обновления статуса VSPhone")
+            self._waiting_tick(f, im, g, p)
             return
-        if self.phase == "farm_waiting" and not self.allowed("farm"):
-            if phase == "profile" and p["balance"] != p["baseline"]:
-                raise Check("Раздачу не увидел, баланс изменился · нужна сверка")
-            raise Check("Создание приостановлено · проверьте открытый стол")
         if not p["job"] and (p["oid"] or p["started"] or p["stake"]):
             self.status("Проверьте незавершённое задание")
             return
@@ -1800,8 +1912,7 @@ class Port:
             kind == "farm"
             and p["job"] == "farm"
             and not self.saw_hand
-            and self.phase
-            in ("farm_waiting", "await_deal", "playing", "verify_deal", "skip_opponent")
+            and self.phase in ("await_deal", "playing", "verify_deal", "skip_opponent")
             and self.check_exit_before_deal(im, g, p)
         ):
             return
@@ -1812,7 +1923,7 @@ class Port:
                 self.phase = "await_deal"
             else:
                 return
-        if self.phase == "farm_waiting" or (
+        if (
             self.phase == "await_deal"
             and kind == "farm"
             and getattr(self, "ready_at", 0)

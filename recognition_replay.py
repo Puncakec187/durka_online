@@ -52,7 +52,10 @@ def _recognize(data, frame):
     # Never use the expected result to fill in missing pixels. Only reuse the
     # evidence which was available before recognition on this particular phone.
     with table_snapshot.decode(data) as image:
-        state = table_view.read_table(image)
+        if frame.get("state", {}).get("reader") == "neural":
+            state = table_view.read_live_table(image)
+        else:
+            state = table_view.read_table(image)
         if not state or state.get("phase") != "table":
             return {}
         if not state.get("uncertain"):

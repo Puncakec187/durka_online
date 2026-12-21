@@ -183,7 +183,7 @@ def decode(data, *, adapt=None):
         if phase == "profile":
             return image, profile_values(image) or {"phase": phase}
         if phase == "unknown":
-            result = table_view.read_table(image)
+            result = table_view.read_live_table(image)
             if result:
                 return image, result
         return image, {"phase": phase}

@@ -19,6 +19,8 @@ SUCCESS_SLOTS = 12
 CAPTURE_SECONDS = 2
 MAX_FRAME_BYTES = 512 * 1024
 FIELDS = (
+    "reader",
+    "trump_reader",
     "action",
     "issue",
     "uncertain",
@@ -111,7 +113,10 @@ def scans(image):
         ("lanczos", tv.cv.INTER_LANCZOS4, 12),
     ):
         trace = {}
-        state = tv.read_table(image, interpolation=mode, ink_margin=ink, trace=trace)
+        if name == "primary":
+            state = tv.read_live_table(image, trace=trace)
+        else:
+            state = tv.read_table(image, interpolation=mode, ink_margin=ink, trace=trace)
         if state and state.get("phase") == "table" and "outlines" in trace:
             readings[name] = {"state": summary(state), "geometry": trace}
             if name == "primary" and state.get("action") in (

@@ -303,6 +303,11 @@ def main():
             import live
 
             operations = live.Live(args.data / "live.sqlite3")
+            import training_frames
+
+            operations.training_frames = training_frames.Capture(
+                training_frames.base(), training_frames.project(args.data)
+            )
             health["live"] = operations.summary()
         server.RequestHandlerClass = handler(store, health, operations)
         server.server_activate()
@@ -323,6 +328,8 @@ def main():
             pass
         finally:
             stop.set()
+            if operations is not None:
+                operations.training_frames.close()
             store.control("running", {"enabled": False})
             guard.close()
 

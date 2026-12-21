@@ -144,11 +144,12 @@ def encode(image, state, *, diagnostics=None):
         or any(masks[0][907:981, x : x + 41].sum() < 70 for x in (301, 370, 438))
     ):
         return reject("toolbar_or_felt")
-    board = tv._scan(masks, 170, 636, False)
+    corners = state.get("_corners")
+    board = corners["board"] if corners is not None else tv._scan(masks, 170, 636, False)
     mask = _faces(frame, board)
     if mask is None:
         return reject("oversized_outline")
-    fan = tv._read_hand(masks, FOOTER)
+    fan = corners["fan"] if corners is not None else tv._read_hand(masks, FOOTER)
     if state.get("issue") in ("hand", "spacing") or state.get("faint_recheck"):
         # A dropped corner still needs a mask. Use the same looser threshold
         # as the stalled-hand retry, without copying the rest of the fan.
