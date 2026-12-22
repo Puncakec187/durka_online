@@ -9,6 +9,7 @@ import numpy as np
 from .corners import corner
 from .locator import Locator, peaks, region
 from .scan import Mark
+from .predict import Reader
 from .v2 import CornerReader
 
 
@@ -61,12 +62,45 @@ def fill_gaps(locator, ink, primary):
     return extra
 
 
-def retry(image, reader, x, y, zone="fan"):
+def _narrow_votes(reader, variants):
+    """For occluded ranks, verify both ends of a stroke and the same-colour suit.
+
+    The centre-only filter can discard a thin rank behind its neighbour.
+    Include the top and bottom of the glyph, ignoring the neighbouring column.
+    No guess from card order, history or suit alone.
+    """
+    votes = []
+    for tile, (card, confidence) in zip(variants, Reader.predict(reader, variants)):
+        if card == "??":
+            continue
+        colour = int(card[1] in "DH")
+        ink = tile[colour]
+        rank = ink[2:45, 6:18]
+        if (
+            np.count_nonzero(rank >= 64) < 38
+            or np.count_nonzero(rank[:12] >= 128) < 8
+            or np.count_nonzero(rank[20:] >= 64) < 6
+            or ink[49:61, 6:16].sum() < 32 * 255
+        ):
+            continue
+        votes.append((card, confidence))
+    if (
+        len(votes) < 5
+        or len({c for c, _ in votes}) != 1
+        or np.median([q for _, q in votes]) < 0.94
+    ):
+        return []
+    return votes
+
+
+def retry(image, reader, x, y, zone="fan", *, narrow=False):
     """Recheck a doubtful glyph at offsets smaller than the detector stride."""
     shifts = (-2, 0, 2) if zone == "fan" else range(-2, 3)
     rows = range(-4, 5, 2) if zone == "fan" else range(-3, 4)
     variants = [clipped(image, x + dx, y + dy, zone) for dx in shifts for dy in rows]
     votes = [(c, q) for c, q in reader.predict(variants) if c != "??"]
+    if not votes and zone == "fan" and narrow:
+        votes = _narrow_votes(reader, variants)
     if len(votes) < 5 or len({c for c, _ in votes}) != 1:
         return "??", 0.0
     return votes[0][0], float(np.median([q for _, q in votes]))
@@ -83,14 +117,17 @@ def dense(points):
 
 
 class FullVision:
-    def __init__(self, models=None):
+    def __init__(self, models=None, *, version="v3"):
+        if version not in ("v3", "v4"):
+            raise ValueError("Unsupported fan model")
+        self.version = version
         if models is None:
             models = Path(__file__).parent
         self.zones = {
             "board": (Locator(), CornerReader()),
             "fan": (
-                Locator(models / "finder_v3.onnx"),
-                CornerReader(models / "hand_v3.onnx"),
+                Locator(models / f"finder_{version}.onnx"),
+                CornerReader(models / f"hand_{version}.onnx"),
             ),
         }
 
@@ -128,7 +165,12 @@ class FullVision:
                 if (specialist and (c == "??" or i >= len(raw))) or (
                     footer is not None and zone == "board" and c == "??"
                 ):
-                    checked, quality = retry(image, reader, x, y, zone)
+                    checked, quality = retry(
+                        image, reader, x, y, zone,
+                        narrow=(
+                            self.version == "v4" and specialist and 14 <= len(points) <= 16
+                        ),
+                    )
                     if c != "??" and checked != c:
                         checked, quality = "??", 0.0
                     c, q = checked, quality

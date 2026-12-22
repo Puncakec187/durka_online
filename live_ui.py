@@ -414,7 +414,7 @@ class Panel:
             )
             lines = [
                 "<b>🚫 С кем не играть</b>",
-                "Общий список для всех телефонов. Автодобавление действует, когда поражений больше, чем побед.",
+                "Общий список для всех телефонов. Можно указать начало ника с многоточием, например Игрок… Своих бот проверяет отдельно. Автодобавление действует, когда поражений больше, чем побед.",
             ]
             for r in rows[:8]:
                 lines.append(
@@ -805,7 +805,7 @@ class Panel:
                 "description": "Описание с подстановкой {amount}",
                 "server": "Имя сервера в игре",
                 "nick": "Ваш точный игровой ник",
-                "block": "Ник соперника",
+                "block": "Полный ник или видимое начало с многоточием, например Игрок…",
                 "find": "Имя покупателя",
             }[p[1]]
             self.input = (p, now() + 180)
@@ -829,7 +829,8 @@ class Panel:
             if not (0 if key == "reserve" else 1) <= value <= limit:
                 raise ValueError()
         elif key in ("block", "nick", "server", "find"):
-            if not re.fullmatch(r"[\w .-]{1,28}", value):
+            pattern = r"[\w .-]{1,28}…?" if key == "block" else r"[\w .-]{1,28}"
+            if not re.fullmatch(pattern, value):
                 raise ValueError()
             if key == "nick":
                 db.sql(

@@ -53,7 +53,7 @@ def decide(player, hand, trump, piles, empty, action):
         "throw_target": [800, 960],
     }
     player.observe(view)
-    point = turn(view)
+    point = getattr(player, "choose", turn)(view)
     if not point:
         raise AssertionError("Missing decision for a complete position")
     if len(point) == 2:
@@ -82,11 +82,13 @@ def duel(seed, left, right, *, limit=180):
         a, b = hands[attacker], hands[defender]
         piles = []
         took = False
+        last_observed = 0
         for i in range(min(5 if first else 6, len(b))):
             if not a:
                 break
             action = "lead" if not i else "pass" if took else "done"
             card = decide(players[attacker], a, trump, piles, not deck, action)
+            last_observed = len(piles)
             if card is None:
                 if not i:
                     raise AssertionError("Passed an opening lead")
@@ -110,17 +112,26 @@ def duel(seed, left, right, *, limit=180):
                     if not deck and not b:
                         return 1 if defender == 0 else -1
                     piles[-1][1] = cover
-                    if isinstance(players[defender], TableMemory):
+                    if not isinstance(players[defender], str):
                         players[defender].observe(
                             {
                                 "phase": "table",
-                                "hand": b,
+                                "hand": list(b),
+                                "stock_empty": not deck,
                                 "action": "wait",
-                                "piles": piles,
+                                "piles": [p[:] for p in piles],
                                 "trump": trump,
                                 "uncertain": False,
                             }
                         )
+        # A capped attack has no further decision, but both players see
+        # the final table before it is cleared. Never expose the hidden hand.
+        if len(piles) > last_observed and not isinstance(players[attacker], str):
+            players[attacker].observe({
+                "phase": "table", "hand": list(a), "action": "pass" if took else "done",
+                "piles": [p[:] for p in piles], "trump": trump,
+                "stock_empty": not deck, "uncertain": False,
+            })
         if took:
             b.extend(c for pair in piles for c in pair if c)
         else:

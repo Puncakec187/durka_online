@@ -11,6 +11,7 @@ from queue import LifoQueue
 
 from PIL import Image, ImageChops, ImageOps, ImageStat
 
+import opponents
 import strategy
 from cards import RANKS, SUITS, beats, cover_suits, visible_moves
 from live import norm
@@ -409,7 +410,13 @@ def _defence(state):
                 and len(pairs) == 1
                 and state.get("stock_empty") is False
                 and all(c[1] == trump for c in options)
-                and strategy.keep_trump(hand, trump, attack, state.get("discarded", ()))
+                and strategy.keep_trump(
+                    hand, trump, attack, state.get("discarded", ()),
+                    known=state.get("opponent_known", ()),
+                    held=state.get("opponent_count"),
+                    style=state.get("trump_style", 0),
+                    belief=state.get("opponent_belief", ()),
+                )
             ):
                 return tuple(state["button"])
             rejected = state.get("rejected_card")
@@ -430,6 +437,8 @@ def _defence(state):
                 defending=tuple(c for pair in pairs for c in pair if c),
                 known=state.get("opponent_known", ()) if len(attacks) == 1 else (),
                 held=state.get("opponent_count") if len(attacks) == 1 else None,
+                style=state.get("trump_style", 0),
+                belief=state.get("opponent_belief", ()),
                 allow_take=can_take and state.get("stock_empty") is True,
             )
             if card is None and can_take:
@@ -520,6 +529,8 @@ def _throw_in(state):
         discarded=state.get("discarded", ()),
         known=state.get("opponent_known", ()),
         held=state.get("opponent_count"),
+        style=state.get("trump_style", 0),
+        belief=state.get("opponent_belief", ()),
     )
     if card is None:
         return tuple(state["button"]) if state.get("button") else None
@@ -933,6 +944,8 @@ def turn(state):
             state.get("discarded", ()),
             known=state.get("opponent_known", ()),
             held=state.get("opponent_count"),
+            style=state.get("trump_style", 0),
+            belief=state.get("opponent_belief", ()),
         )
         if card == state.get("rejected_card"):
             choices = [
@@ -1160,10 +1173,16 @@ def lobby_opponent(words):
         and 30 <= w["y"] + w["h"] / 2 < 330
         and not re.fullmatch(r"готов[а!]*", w["s"], re.IGNORECASE)
     ]
+    # A level badge on a separate line is not part of the name.
+    if any(re.search(r"[^\W\d_]", w["s"]) for w in labels):
+        labels = [w for w in labels if not (
+            w["s"].isdigit() and len(w["s"]) <= 3
+            and all(abs(v["y"] - w["y"]) > 22 for v in labels if not v["s"].isdigit())
+        )]
     if not labels or max(w["y"] for w in labels) - min(w["y"] for w in labels) > 22:
         return ""
-    name = text_at(labels, 270, 30, 550, 300)
-    if not re.fullmatch(r"[\w .-]{2,28}", name) or re.search(
+    name = opponents.cleaned(text_at(labels, 270, 30, 550, 300))
+    if not re.fullmatch(r"[\w .-]{1,28}…?", name) or not re.search(r"\w", name) or re.search(
         r"жд[её]м|ожидани|игрока|соперника|готов|пригласить|начало|реванш|ставк",
         name,
         re.IGNORECASE,

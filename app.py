@@ -301,7 +301,10 @@ def main():
         operations = None
         if args.connect or args.session:
             import live
+            from card_vision import runtime
 
+            # Load the fan locator and classifier before the first live hand.
+            health["vision_at_start"] = runtime.cards.run(lambda model: model.version) or "classic"
             operations = live.Live(args.data / "live.sqlite3")
             import training_frames
 

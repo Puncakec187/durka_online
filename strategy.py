@@ -1,15 +1,20 @@
 """Use public cards only. Memory belongs to one game on one phone."""
 
 from functools import cache
-from itertools import pairwise
+from itertools import combinations, pairwise
 
 import draw_phase
 import endgame
+import opponent_model
 from cards import RANKS, SUITS, beats, visible_moves
 from turn_history import OwnPlays
 
 PACK = frozenset(r + s for r in RANKS for s in SUITS)
 SEARCH_LIMIT = 1200
+# Margin for keeping a trump on high / low attacks, tuned on mirrored deals.
+PICKUP_MARGINS = (-2.0, -0.75)
+COVER_MARGIN = 0.35
+ATTACK_MARGIN = 0.55
 
 
 class HandMemory:
@@ -220,6 +225,9 @@ class TableMemory:
         self.pickup = set()
         self._taking = {}
         self._opponent_start = 6
+        self._tracked_draw = False
+        self._replies = {}
+        self.belief = opponent_model.Belief()
         self._attacks = set()
         self._defence_hand = set()
         self._attack_hand = set()
@@ -269,7 +277,9 @@ class TableMemory:
                 gained = defending - self._defence_hand
                 if (
                     role == "defend"
-                    and len(self._defence_hand) >= 6
+                    and (len(self._defence_hand) >= 6 or (
+                        state.get("stock_empty") is True and self._defence_hand
+                    ))
                     and self._defence_hand <= defending
                     and self._attacks <= gained
                     and len(gained) <= 6
@@ -477,8 +487,16 @@ class TableMemory:
         hand = state.get("hand", ())
         piles = state.get("piles", ())
         visible = {c for pair in piles for c in pair if c}
+        # A player can empty their hand on the sixth card before the refill.
+        # Only extend an observed bout, never infer an empty hand from a gap.
+        final_table = (
+            state.get("stock_empty") is False
+            and len(piles) == 6 and len(self._attacks) >= 5
+            and self._attacks <= dict(piles).keys() and self.pairs <= visible
+            and state["action"] in ("done", "pass", "wait")
+        )
         if (
-            not hand
+            (not hand and not final_table)
             or not visible.issubset(PACK)
             or not PACK.issuperset(hand)
             or len(set(hand)) != len(hand)
@@ -497,6 +515,15 @@ class TableMemory:
             "pass": "attack",
             "take": "defend",
         }.get(action)
+        if (
+            role == "attack" and self.role == "defend"
+            and state.get("stock_empty") is False
+            and 0 < len(self._attacks) < (6 if self.out else 5)
+            and self._attacks <= self.pairs
+            and len(self.pairs) == 2 * len(self._attacks)
+            and self.pairs.isdisjoint(hand) and self.pairs.isdisjoint(visible)
+        ):
+            self.belief.ended_attack(self.pairs, trump)
         self._count_hand(state, role, piles, visible)
         if role and self.role != role:
             self.out.update(self.pairs)
@@ -526,15 +553,39 @@ class TableMemory:
             state["attack_limit"] = 6 if self.out - conflict else 5
         state["discarded"] = tuple(sorted(self.out - conflict))
         state["opponent_known"] = tuple(sorted(self.known))
-        if role and state.get("stock_empty") is False:
+        # Within this deal only. A refusal is weak evidence (they may
+        # have no trump). One attack cannot vote twice on successive frames.
+        if role == "attack" and state.get("stock_empty") is False and piles:
+            attack, cover = piles[0]
+            if attack[1] != trump:
+                if cover and cover[1] == trump:
+                    self._replies[attack] = 2
+                elif action == "pass" and cover is None:
+                    self._replies[attack] = -1
+        if len(self._replies) >= 2:
+            state["trump_style"] = max(-2, min(2, sum(self._replies.values())))
+        if (
+            role and state.get("stock_empty") is False
+            and not (conflict or state.get("restored_table") or state.get("suspect_cover"))
+        ):
+            self.belief.observe(action, piles, trump, self.out.union(hand, visible), self.known)
+            state["opponent_belief"] = self.belief.snapshot()
+        if role and type(state.get("stock_empty")) is bool:
             spent = (
                 len(piles) if role == "defend" else sum(b is not None for a, b in piles)
             )
             held = max(len(self.known), self._opponent_start - spent)
-            # While a stock is visible, at least one trump must remain in it.
             available = PACK.difference(self.out, hand, visible)
-            if held < len(available):
-                state["opponent_count"] = held
+            if not state["stock_empty"]:
+                # At least one unseen trump must still be under the stock.
+                if (1 <= len(available) - held <= 24
+                        and any(c[1] == trump for c in available - self.known)):
+                    self._tracked_draw = True
+                    state["opponent_count"] = held
+            elif self._tracked_draw:
+                # The last refill may be short. Larger unexplained hands
+                # suggest a missing discard or a pickup between frames.
+                state["opponent_count"] = min(len(available), held)
 
 
 def opening(hand, trump, empty, discarded=(), known=()):
@@ -579,11 +630,17 @@ def _draw_choice(
     *,
     known=(),
     held=None,
+    style=0,
+    belief=(),
     defending=(),
     throwing=(),
 ):
     """Prefer the established move unless the same deals favour a different one."""
-    if len(options) < 2 or len(discarded) < 4 or len(hand) > 9:
+    if len(options) < 2 or len(hand) > 14 or (not discarded and held is None):
+        return default
+    # With little history, keep the established opening and legal plain
+    # throws. Defensive replies can already use the public attack.
+    if not defending and len(discarded) < 4:
         return default
     scores = draw_phase.advance(
         tuple(hand),
@@ -594,16 +651,29 @@ def _draw_choice(
         tuple(options),
         tuple(map(tuple, throwing)),
         held=held,
+        style=style,
+        belief=belief,
     )
     if not scores:
         return default
-    return max(
-        zip(options, scores, strict=True), key=lambda cv: cv[1] + 2 * (cv[0] == default)
-    )[0]
+
+    def utility(item):
+        card, value = item
+        # The rollout normally conserves trumps. Also price the possibility
+        # of an unanswerable trump throw we actually saw them pick up.
+        if defending and len(defending) < (11 if discarded else 9):
+            dangerous = (c for c in known if c[1] == trump)
+            value -= (1.5 + 0.25 * style) * _threats(
+                hand, card, trump, defending, dangerous
+            )
+        return value + (COVER_MARGIN if defending else ATTACK_MARGIN) * (card == default)
+
+    return max(zip(options, scores, strict=True), key=utility)[0]
 
 
 def throw_in(
-    options, hand, trump, empty, taking, *, piles=(), discarded=(), known=(), held=None
+    options, hand, trump, empty, taking, *, piles=(), discarded=(),
+    known=(), held=None, style=0, belief=(),
 ):
     card = min(options, key=lambda c: (c[1] == trump, RANKS.index(c[0])))
     # Keep the last trumps during the draw phase. A spare low trump may still
@@ -634,10 +704,15 @@ def throw_in(
             throwing=piles,
             known=known,
             held=held,
+            style=style,
+            belief=belief,
         )
     table = tuple(c for pair in piles for c in pair if c)
     if empty is True and discarded and table:
         them = PACK.difference(discarded, hand, table)
+        if held is not None and held != len(them):
+            # Do not donate a trump on the basis of an impossible hand.
+            return None if taking and card[1] == trump else card
         if 1 <= len(them) <= 12:
             free = min(6 - len(piles), len(them) - sum(b is None for a, b in piles))
             if free <= 0:
@@ -911,14 +986,69 @@ def _threats(hand, card, trump, defending, possible):
     )
 
 
-def keep_trump(hand, trump, attack, discarded):
-    """Draw phase, one fresh attack, only trump covers available."""
-    return (
-        3 <= len(hand) <= 8
-        and len(discarded) < 24
-        and attack[1] != trump
-        and attack[0] in "JQKA"
+def _missing_pair(hand, unknown, known, trump, options, defending, default):
+    """Average plausible missed discards without treating any one as proven."""
+    possible = [c for c in unknown if c not in known]
+    hands = []
+    for a, b in combinations(possible, 2):
+        if beats(a, b, trump) or beats(b, a, trump):
+            hands.append(tuple(c for c in unknown if c != a and c != b))
+    if not hands or len(hands) * len(options) > 160:
+        return default
+
+    def forecast(card):
+        rest = [x for x in hand if x != card] if defending else hand
+        table = (*defending, card) if defending else ()
+        first = None if defending else card
+        return sum(_projection(rest, other, trump, first, True, table) for other in hands)
+
+    return max(options, key=lambda c: (forecast(c), c == default))
+
+
+def _exposure(hand, trump, table, discarded, known, card):
+    """Price plain follow-ups by the answers left after this particular cover."""
+    if len(hand) == 1 or len(table) >= (11 if discarded else 9):
+        return 0
+    rest = [c for c in hand if c != card]
+    ranks = {c[0] for c in table} | {card[0]}
+    available = PACK.difference(hand, table, discarded)
+    cost = 0
+    for follow in available:
+        if follow[0] not in ranks or follow[1] == trump and follow not in known:
+            continue
+        plain = any(h[1] != trump and beats(h, follow, trump) for h in rest)
+        if plain:
+            price = 1
+        elif any(beats(h, follow, trump) for h in rest):
+            price = 3
+        else:
+            price = 5
+        cost += price * (5 if follow in known else 1)
+    return cost
+
+
+def keep_trump(
+    hand, trump, attack, discarded, *, known=(), held=None, style=0, belief=()
+):
+    """Only invoked for a verified first attack with exclusively trump covers."""
+    if not (3 <= len(hand) <= 8 and len(discarded) < 24 and attack[1] != trump):
+        return False
+    baseline = attack[0] in "JQKA"
+    if held is None or len(hand) < 6:
+        return baseline
+    covers = tuple(c for c in hand if c[1] == trump)
+    if not covers or len(covers) == len(hand):
+        return False
+    scores = draw_phase.advance(
+        tuple(hand), trump, tuple(discarded), tuple(known), (attack,),
+        (*covers, None), held=held, style=style, belief=belief,
     )
+    if not scores:
+        return baseline
+    # Compare taking the whole table, including their matching throws,
+    # against each trump on precisely the same hands and draws.
+    advantage = scores[-1] - max(scores[:-1])
+    return advantage > PICKUP_MARGINS[0 if baseline else 1]
 
 
 def plan(
@@ -931,6 +1061,8 @@ def plan(
     options=None,
     known=(),
     held=None,
+    style=0,
+    belief=(),
     allow_take=False,
 ):
     """Rank legal actions using public information and the cost of the next reply."""
@@ -938,26 +1070,19 @@ def plan(
         options = hand
         default = opening(hand, trump, empty, discarded, known)
     else:
-        # A new rank lets the attacker shed matching plain cards. During
-        # the draw, an opponent is less likely to spend a trump this way.
-        # Give extra weight to cards we actually saw them pick up.
         pressure = {}
         if empty is False and len(options) > 1:
-            seen = set(discarded).union(hand, defending)
-            on_table = {c[0] for c in defending}
-            for rank in {c[0] for c in options} - on_table:
-                pressure[rank] = sum(
-                    4 if rank + suit in known else 1
-                    for suit in SUITS
-                    if suit != trump and rank + suit not in seen
-                )
+            pressure = {
+                c: _exposure(hand, trump, defending, discarded, known, c)
+                for c in options
+            }
 
         default = min(
             options,
             key=lambda c: (
                 c[1] == trump,
                 _threats(hand, c, trump, defending, known) if known else 0,
-                10 * RANKS.index(c[0]) + 38 * pressure.get(c[0], 0),
+                10 * RANKS.index(c[0]) + 9 * pressure.get(c, 0),
             ),
         )
     if empty is False:
@@ -974,6 +1099,8 @@ def plan(
             default,
             known=known,
             held=held,
+            style=style,
+            belief=belief,
             defending=defending,
         )
     if not empty or not discarded or (len(options) < 2 and not allow_take):
@@ -985,6 +1112,11 @@ def plan(
     if not 1 <= len(unknown) <= 12 or len(hand) > 12:
         return default
 
+    if held is not None and held != len(unknown):
+        # Never choose a voluntary pickup from an inconsistent endgame.
+        if held > 0 and len(unknown) - held == 2 and set(known).issubset(unknown):
+            return _missing_pair(hand, unknown, known, trump, options, defending, default)
+        return default
     choices = [*options, None] if defending and allow_take else options
     results = endgame.scores(
         hand, unknown, trump, choices, defending, defending=bool(defending)

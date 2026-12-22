@@ -9,6 +9,7 @@ from PIL import ImageChops, ImageStat
 
 import farm_dialog
 import live_turns as vision
+import opponents
 import phone_link
 import phone_setup
 import services
@@ -701,6 +702,11 @@ class Port:
         if kind == "farm" and self.phase == "await_deal":
             # A soft pause finishes a dealt game, but cannot start a new one.
             cfg, p = self.db.config(), self.db.phone(self.pid)
+            if point == READY and (
+                self.db.lobby_owner(self.pid, p["stake"]) is not None
+                or self.db.exclusion(self.pid, p["opponent"])
+            ):
+                return False
             if self.db.info.get("vs_error") or not cfg["farm"] or not self.stake_allowed(cfg, p, p["stake"]):
                 if point == READY:
                     return False
@@ -1165,6 +1171,12 @@ class Port:
                 self.slider_attempt = (target, attempt + 1, time.monotonic())
                 self.status(f"Выставляю ставку {target} кр.")
             else:
+                # Reserve under the same lock as the check. Network I/O stays outside.
+                other = db.lobby_owner(self.pid, stake)
+                if other is not None:
+                    self.status(f"Жду раздачу на телефоне {other} · {stake} кр.")
+                    return
+                db.dealt.pop(self.pid, None)
                 # Persist the claim before dispatch. Lost acknowledgements must
                 # never send Create a second time, even across a server restart.
                 db.sql(
@@ -1288,11 +1300,12 @@ class Port:
         if (replacement or not name) and not amounts and not verified_button:
             self.status("Свой стол · сверяю ставку и готовность")
             return
+        reason = "peer" if db.lobby_owner(self.pid, p["stake"]) is not None else db.exclusion(self.pid, name)
         retry = False
-        if replacement:
+        if replacement and not reason:
             # A new occupant can clear our ready flag. Never toggle on
             # unchanged frames or repeat a command with an uncertain result.
-            changed = name and norm(name) != norm(p["opponent"])
+            changed = name and not opponents.matches(name, p["opponent"])
             if not (changed or self.seat_empty or (rival and not self.rival_ready)):
                 # The first tap can land during a seat transition. Only an
                 # acknowledged gesture followed by the same, still active
@@ -1306,27 +1319,34 @@ class Port:
                 ):
                     return
                 retry = True
-        excluded = bool(
-            name and db.one("SELECT 1 FROM blocks WHERE norm=?", (norm(name),))
-        )
-        if excluded:
-            self.deadline = now() + 120
-            self.status("Соперник в исключениях · пропускаю")
-            if not verified_button or self.saw_hand or self.link.interrupted:
-                return
-        if replacement or not name or excluded:
-            # An unstable nickname or badge must not prevent a verified
-            # replacement from starting. Exclusion lists require exact names.
-            blocked = db.one("SELECT 1 FROM blocks LIMIT 1")
+        reasons = {
+            "peer": "на этой ставке ждёт свой телефон",
+            "own": "свой аккаунт",
+            "blocked": "соперник в исключениях",
+            "unknown": "ник не читается при активном списке",
+        }
+        if reason and (not verified_button or self.saw_hand or self.link.interrupted):
+            self.status("Сверяю стол · " + reasons[reason])
+            return
+        if replacement or not name or reason or opponents.clipped(name):
+            # Never mix a rejected observation with a permitted one. An unreadable
+            # name gets one extra chance, then leave the confirmed pre-deal lobby.
             candidate = (
-                norm(name) if blocked or not verified_button else "",
+                reason,
+                opponents.key(name) if not reason and (not verified_button or opponents.clipped(name)) else "",
                 rival if not verified_button else False,
                 retry and not verified_button,
                 verified_button,
             )
-            if previous != candidate:
-                self.ready_candidate = candidate
-                self.status("Свой стол · подтверждаю активную кнопку «Готов»")
+            stamp, receipt = time.monotonic(), f.get("frame")
+            count = 1
+            if (previous and previous[0] == candidate and receipt
+                    and previous[1] != receipt and stamp - previous[2] <= 8):
+                count += previous[3]
+            if count < (3 if reason == "unknown" else 2):
+                self.ready_candidate = (candidate, receipt, stamp, count)
+                self.status("Сверяю стол · " + reasons[reason] if reason else
+                            "Свой стол · подтверждаю активную кнопку «Готов»")
                 return
         with db.lock:
             latest = db.phone(self.pid)
@@ -1335,29 +1355,22 @@ class Port:
                 or latest["opponent"] != p["opponent"]
                 or latest["changed"] != p["changed"]
                 or latest["stake"] != p["stake"]
+                or latest["balance"] != p["balance"]
+                or latest["baseline"] != p["baseline"]
                 or not self.allowed("farm")
+                or not db.config()["farm"]
             ):
                 return
-            skip = False
-            if db.one("SELECT 1 FROM blocks LIMIT 1"):
-                if not name:
-                    self.status("Свой стол · сверяю ник с исключениями")
-                    return
-                if db.one("SELECT 1 FROM blocks WHERE norm=?", (norm(name),)):
-                    if not excluded or not db.config()["farm"]:
-                        return
-                    # Two matching pre-deal frames. Only leave once, then
-                    # reconcile the original reservation in the profile.
-                    self._skipped_opponent = skip = True
-                    self.phase = "skip_opponent"
-                    self.deadline = now() + 60
-                    self._check_create_at = None
-                elif excluded:
-                    return
+            current = "peer" if db.lobby_owner(self.pid, p["stake"]) is not None else db.exclusion(self.pid, name)
+            if current != reason:
+                return
+            skip = bool(reason)
             if skip:
-                db.log(
-                    f"Телефон {p['display_number']} · пропуск соперника из исключений"
-                )
+                self._skipped_opponent = True
+                self.phase = "skip_opponent"
+                self.deadline = now() + 60
+                self._check_create_at = None
+                db.log(f"Телефон {p['display_number']} · пропуск · {reasons[reason]}")
             elif replacement:
                 db.sql("UPDATE phones SET opponent=? WHERE id=?", (name, self.pid))
                 self.match = None
@@ -2279,6 +2292,9 @@ class Port:
                     )
             if phase == "table" and g["action"] != "ready" and self.phase == "playing":
                 if g.get("hand") and not g.get("uncertain", True):
+                    if kind == "farm" and not self.saw_hand:
+                        with db.lock:
+                            db.dealt[self.pid] = db.reset_identity(p)
                     self.saw_hand = True
                 if kind == "farm" and not self.link.can_play(g, receipt=f.get("frame")):
                     if self._diagnostics:
@@ -2415,6 +2431,11 @@ class Port:
                 self.status("Открываю настройки своего стола")
                 self.act(f, SETUP_TAB, "farm")
             elif phase == "setup":
+                if cfg["low"] == cfg["high"]:
+                    other = db.lobby_owner(self.pid, cfg["low"])
+                    if other is not None:
+                        self.status(f"Жду раздачу на телефоне {other} · {cfg['low']} кр.")
+                        return
                 self.farm_setup(im, g, p, cfg)
             else:
                 self.status("Откройте вкладку «Профиль»")

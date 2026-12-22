@@ -9,10 +9,15 @@ from itertools import pairwise
 _log = logging.getLogger(__name__)
 
 
+def _version():
+    mode = os.environ.get("TREFA_VISION")
+    return mode if mode in ("classic", "v3") else "v4"
+
+
 def _load():
     from .v3 import FullVision
 
-    return FullVision()
+    return FullVision(version=_version())
 
 
 def _load_trump():
@@ -29,7 +34,7 @@ class Session:
         self.retry_at = 0.0
 
     def run(self, infer):
-        if os.environ.get("TREFA_VISION") == "classic":
+        if _version() == "classic":
             return None
         try:
             with self.lock:
@@ -80,6 +85,15 @@ def fan_targets(hand, footer):
         return {}
     if any("?" in c for _, _, c in hand):
         return {}
+    # On a 1080 x 2340 capture the fan sits about 15 logical pixels higher
+    # relative to the toolbar. Normalize the reference for the two height
+    # checks only. Keep the actual landmarks and the drag coordinates intact.
+    if (
+        _version() == "v4" and footer == 953
+        and 171 <= footer - hand[0][1] <= 180
+        and 219 <= footer - hand[-1][1] <= 226
+    ):
+        footer -= 15
     # A ten starts further left than a single glyph. Fit the full set of
     # indices to one line in x. A missing slot or a moving card breaks the fit.
     xs = [x + 8 * (c[0] == "T") for x, _, c in hand]

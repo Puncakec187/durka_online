@@ -2,7 +2,7 @@
 
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -240,8 +240,28 @@ class Parallel(TestCase):
 
     @patch("live_phone.time.sleep")
     @patch("live_turns.ocr", side_effect=lambda im: im.info["words"])
-    def test_two_ports_create_and_settle_each_others_opposite_results(self, *_):
+    def test_only_one_create_when_two_phones_race(self, *_):
         barrier = Barrier(2)
+        def start(port):
+            port.control.action = Mock()
+            port.control.task = Mock(return_value={"pending": False, "done": True})
+            def read():
+                im, g = farm.setup()
+                barrier.wait(timeout=5)
+                port.last = time.monotonic()
+                return {"frame": (port.pid, port.last), "game": g}, im, g
+            port._capture = read
+            port.tick()
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(start, self.ports.values()))
+        self.assertEqual(sum(p.control.action.call_count for p in self.ports.values()), 1)
+        self.assertEqual(len(self.db.sql("SELECT id FROM phones WHERE job='farm'")), 1)
+
+    @patch("live_phone.time.sleep")
+    @patch("live_turns.ocr", side_effect=lambda im: im.info["words"])
+    def test_staggered_create_then_parallel_games_and_settlement(self, *_):
+        barrier = Barrier(2)
+        ready, checked, dealt = Event(), Event(), Event()
 
         def simulate(pid):
             port = self.ports[pid]
@@ -250,7 +270,8 @@ class Parallel(TestCase):
             def send(s, p):
                 self.assertEqual(s["code"], self.db.refs[pid])
                 self.assertEqual(p["frame"][0], pid)
-                barrier.wait(timeout=4)
+                if p.get("action") == "back":
+                    barrier.wait(timeout=5)
 
             port.control.action = Mock(side_effect=send)
             port.control.task = Mock(return_value={"pending": False, "done": True})
@@ -272,8 +293,27 @@ class Parallel(TestCase):
                 return {"frame": (pid, port.last), "game": g.copy()}, im, g.copy()
 
             port._capture = read
-            for _ in range(5):
+            if not winner:
+                self.assertTrue(ready.wait(5))
+                port._capture = lambda: ({"frame": (pid, 0), "game": {"phase": "setup"}}, *farm.setup())
+                port.last = time.monotonic()
                 port.tick()
+                port.control.action.assert_not_called()
+                self.assertFalse(self.db.phone(pid)["job"])
+                checked.set()
+                self.assertTrue(dealt.wait(5))
+                port._capture = read
+            port.tick()
+            port.tick()
+            if winner:
+                ready.set()
+                self.assertTrue(checked.wait(5))
+            port.tick()
+            if winner:
+                dealt.set()
+            barrier.wait(timeout=5)
+            port.tick()
+            port.tick()
             self.assertIsNone(next(frames, None))
             self.assertEqual(port.control.action.call_count, 3)
 

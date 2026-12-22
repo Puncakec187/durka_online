@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 import live_market as market
+import opponents
 import services
 
 TRIAL_STATUS = "Проверка фарма · одна партия, 100 кр."
@@ -180,6 +181,7 @@ class Live:
         self.market_refresh = threading.Event()
         self.next_play = 0.0
         self.ports = {}
+        self.dealt = {}  # pid -> reservation whose actual hand has been seen
         self.setups = {}
         self.active = set()
         self.current = set()
@@ -235,6 +237,21 @@ class Live:
 
     def phone(self, pid):
         return self.one("SELECT * FROM numbered_phones WHERE id=?", (pid,))
+
+    def lobby_owner(self, pid, stake):
+        """One pending public table per stake. 'started' is set BEFORE Ready."""
+        with self.lock:
+            for other in self.sql(
+                """SELECT * FROM numbered_phones WHERE id<>? AND job='farm'
+                   AND stake=? ORDER BY id""", (pid, stake)
+            ):
+                if not other["started"] or self.dealt.get(other["id"]) != self.reset_identity(other):
+                    return other["display_number"]
+        return None
+
+    def exclusion(self, pid, name):
+        with self.lock:
+            return opponents.exclusion(self.db, pid, name)
 
     def removal_block(self, phone):
         """Only an idle, disabled device missing from a healthy online list qualifies."""
@@ -313,7 +330,8 @@ class Live:
             return controller.handle("action", payload)
 
     def block(self, name, source):
-        if not (1 <= len(name) <= 28) or not norm(name):
+        name = opponents.cleaned(name)
+        if not (1 <= len(name) <= 28) or not any(c.isalnum() or c == "_" for c in name):
             raise ValueError("Проверьте ник")
         self.sql(
             "INSERT OR IGNORE INTO blocks(nick,norm,added,source) VALUES(?,?,?,?)",
@@ -861,7 +879,8 @@ class Live:
                     ),
                     True,
                 )
-            elif delta < 0 and p["opponent"] and self.config()["auto_block"]:
+            elif (delta < 0 and p["opponent"] and not opponents.clipped(p["opponent"])
+                  and self.config()["auto_block"]):
                 stats = self.one(
                     "SELECT sum(delta<0) l,sum(delta>0) w FROM games WHERE opponent=? AND oid=''",
                     (norm(p["opponent"]),),

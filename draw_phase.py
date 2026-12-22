@@ -4,6 +4,8 @@ from functools import lru_cache
 from math import tanh
 from random import Random
 
+import ismcts
+import opponent_model
 from cards import RANKS, SUITS
 from endgame import INDEX, _bits
 
@@ -134,17 +136,23 @@ def _ending_logit(a, b, trumps, same, covers, prices, plain_suits):
 
 @lru_cache(maxsize=384)
 def advance(
-    hand, trump, discarded, known, defending, options, throwing=(), *, held=None
+    hand, trump, discarded, known, defending, options, throwing=(),
+    *, held=None, style=0, belief=(),
 ):
     """Sample identical possible draws for each move, reserving a bottom trump."""
     # A seed independent of the deal keeps two verification frames identical.
-    n = 32
+    n = 64
     table = defending or tuple(c for pair in throwing for c in pair if c)
     unanswered = sum(cover is None for _, cover in throwing)
     taking = bool(unanswered)
     if len(set(hand + table)) != len(hand) + len(table) or not PACK.issuperset(
         hand + table
     ):
+        return ()
+    if (trump not in INDEX or not PACK.issuperset(discarded)
+            or not set(discarded).isdisjoint(hand + table)
+            or len(set(known)) != len(known)
+            or any(c is not None and c not in hand for c in options)):
         return ()
     available = sorted(PACK.difference(hand, discarded, table))
     if not set(known).issubset(available):
@@ -154,9 +162,12 @@ def advance(
     # The opponent is normally holding six at the start of the bout.
     # After a pickup this is an estimate, never a proof of card ownership.
     used = (len(defending) + 1) // 2 if defending else len(throwing) - unanswered
-    held = max(len(known), 6 - used, held or 0)
+    if held is None:
+        held = max(len(known), 6 - used)
+    elif held < max(len(known), 6 - used):
+        return ()
     count = len(available) - held
-    if not bottom or not 1 <= count <= 20:
+    if not bottom or not 1 <= count <= 24:
         return ()
     bit, same, covers, prices = INDEX[trump]
     trumps = sum(bit[r + trump] for r in RANKS)
@@ -169,6 +180,11 @@ def advance(
     rng = Random(107)
     rng.shuffle(bottom)
     samples = []
+    # Enumerate the last draw exactly, without repeating identical deals.
+    if count == 1:
+        n = len(bottom)
+    elif len(hand) > 9:
+        n = 40
     for i in range(n):
         last = bottom[i % len(bottom)]
         pile = [
@@ -227,67 +243,114 @@ def advance(
         v = power(a, b, stage) - power(b, a, stage) + stage[0]
         return 38 * tanh(v * 0.5)
 
-    def run(move, op, deck):
-        # Finish only this exchange, then evaluate who leads next. The
-        # draw order matters most as the stock runs out (last card trump).
-        a, b = (op, ours) if defending else (ours, op)
-        sign = -1 if defending else 1
-        table = board
-        ranks = board_ranks
-        took = taking
-        if defending:
-            b ^= move
-            table |= move
-            ranks |= same[move]
-            left = min(6 - used, b.bit_count())
-        elif throwing:
-            left = min(6 - len(throwing), b.bit_count() - unanswered) if move else 0
+    def exchange(a, b, sign, deck, pos, move, initial, limit, tree=None):
+        """One exchange plus refill, always drawing for the attacker first."""
+        table = board if initial else 0
+        ranks = board_ranks if initial else 0
+        took = taking if initial else False
+        if initial and defending:
+            if move:
+                b ^= move
+                table |= move
+                ranks |= same[move]
+            else:
+                took = True
+            left = min(limit - used, b.bit_count() - int(took))
+            move = 0
+        elif initial and throwing:
+            left = min(limit - len(throwing), b.bit_count() - unanswered) if move else 0
         else:
-            left = min(6, b.bit_count())
+            left = min(limit, b.bit_count())
 
         for i in range(left):
-            if i == 0 and not defending:
+            if i == 0 and move:
                 c = move
             else:
-                choices = a & ranks & ~trumps
-                if not choices:
+                choices = a & ranks
+                plain = choices & ~trumps
+                c = plain & -plain
+                if tree is not None:
+                    c = tree.choose(plain if took else choices, True, c, sign)
+                if not c:
                     break
-                c = choices & -choices
             a ^= c
             table |= c
             ranks |= same[c]
             if took:
                 continue
             replies = b & covers[c]
-            # Allow the defender to save a trump on a high opening card.
-            if not replies or (
-                table == c
-                and not c & trumps
-                and not replies & ~trumps
-                and prices[c] >= 5
+            save = (
+                table == c and not c & trumps and not replies & ~trumps
+                and prices[c] >= (5 if sign < 0 else 5 + style)
                 and b.bit_count() <= 8
-            ):
+            )
+            d = 0 if save else replies & -replies
+            if tree is not None:
+                # The same plain-first rule as the policy. A voluntary take
+                # is considered when a trump is the only possible cover.
+                plain = replies & ~trumps
+                d = tree.choose(plain or replies, not plain, d, -sign)
+            if not d:
                 took = True
                 continue
-            d = replies & -replies
             b ^= d
             table |= d
             ranks |= same[d]
 
         if took:
             b |= table
-        pos = 0
         while pos < count and a.bit_count() < 6:
             a |= deck[pos]
             pos += 1
         while pos < count and b.bit_count() < 6:
             b |= deck[pos]
             pos += 1
-        if not (a and b):
-            return sign * (38 if not a else -38)
         if not took:
             a, b = b, a
             sign = -sign
-        return sign * value(a, b, count - pos)
+        return a, b, sign, pos
 
-    return tuple(sum(run(bit[c] if c else 0, *s) for s in samples) / n for c in options)
+    def run(move, op, deck, tree=None):
+        a, b, sign = (op, ours, -1) if defending else (ours, op, 1)
+        limit = 6 if discarded else 5
+        initial_sign = sign
+        a, b, sign, pos = exchange(a, b, sign, deck, 0, move, True, limit, tree)
+        if not (a and b):
+            return sign * (38 if not a else -38)
+        result = sign * value(a, b, count - pos)
+        if pos == count:
+            return result
+        # The next lead only uses the attacker's hand. Do not select a
+        # different root move for each hidden deal (strategy fusion).
+        lead = a & -a
+        pool = a & ~trumps
+        if pool:
+            for c in _bits(pool):
+                if (same[c] & pool) != c and prices[c] <= prices[lead] + 4:
+                    lead = c
+                    break
+        # A pickup does not lift the five-attack cap on the first discard.
+        next_limit = limit if sign == initial_sign else 6
+        a, b, sign, pos = exchange(a, b, sign, deck, pos, lead, False, next_limit)
+        after = sign * (value(a, b, count - pos) if a and b else 38 if not a else -38)
+        return 0.6 * result + 0.4 * after
+
+    weights = opponent_model.likelihoods(samples, belief, bit, unknown)
+    if not weights:
+        weights = (1.0,) * n
+    total = sum(weights)
+    moves = tuple(bit[c] if c else 0 for c in options)
+    values = {m: tuple(run(m, *s) for s in samples) for m in moves}
+    means = {
+        m: sum(w * v for w, v in zip(weights, values[m], strict=True)) / total
+        for m in moves
+    }
+    # Spend the tree budget near the last draw or on close decisions.
+    # Large fans retain the bounded, weighted paired rollout above.
+    if (
+        held and len(hand) <= 10 and len(moves) > 1
+        and (count <= 12 or max(means.values()) - min(means.values()) < 4)
+    ):
+        budget = min(192, 48 + 24 * len(moves))
+        means = ismcts.refine(moves, samples, weights, values, means, run, count, budget)
+    return tuple(means[m] for m in moves)

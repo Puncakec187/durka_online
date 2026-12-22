@@ -462,7 +462,10 @@ class FarmCreate(TestCase):
         self.port.control.action = Mock()
         self.port.control.task = Mock(return_value={"done": True})
         self.port._capture = Mock()
-        self.tick(setup(), setup())
+        self.tick(setup())
+        self.assertEqual(self.taps(), [])
+        self.db.set("high", 250)
+        self.tick(setup(250), setup(250))
         self.db.set("farm", False)
         self.port._capture.side_effect = TimeoutError
         self.port.tick()
@@ -491,6 +494,30 @@ class FarmCreate(TestCase):
             self.taps(), [lp.CREATE_TABLE, lp.READY, lp.BACK, lp.PROFILE_TAB]
         )
         self.assertEqual(self.db.stats(0)["lost"], -100)
+
+    def test_cropped_block_and_missing_name_leave_without_ready(self):
+        self.db.block("Player123456", "ты")
+        for name in ("Player…", "Player . . .", "Player", ""):
+            self.port.retry_after = 0
+            self.tick(setup(), setup())
+            im, g = ready(name=name)
+            im.paste("red", (60, 2060, 300, 2140))
+            for _ in range(2 if name else 3):
+                self.tick((im, g))
+            self.assertEqual(self.taps()[-2:], [lp.CREATE_TABLE, lp.BACK])
+            self.tick(lobby(), lobby())
+            self.tick(profile(), profile())
+        self.assertFalse(self.db.one("SELECT 1 FROM games"))
+
+    def test_own_nick_and_telegram_prefix(self):
+        self.db.sql("INSERT INTO phones(id,key,suffix,nick) VALUES(9,'tmp','…0999','TestPlayer')")
+        self.assertEqual(self.db.exclusion(1, "Test…"), "own")
+        self.assertFalse(self.db.exclusion(9, "TestPlayer"))
+        panel = live_ui.Panel(self.db)
+        panel.input = (["edit", "block"], live.now()+60)
+        panel.set_text("Fox…")
+        self.assertEqual(self.db.exclusion(1, "Fox1234"), "blocked")
+        self.assertFalse(self.db.exclusion(1, "RedFox"))
 
     def test_blocked_unreadable_or_wrong_stake_never_ready(self):
         self.db.block("fOx", "ты")
